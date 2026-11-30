@@ -78,5 +78,27 @@
 ├── backend/             # Go (APIサーバー & バッチ処理 & ドメインロジック)
 ├── frontend/            # Next.js (ダッシュボードUI)
 ├── docker-compose.yml   # ローカル開発用DB環境
+├── .env.example         # 環境変数テンプレート
 └── README.md
+```
+
+---
+
+## 🚀 ローカルDB環境（PostgreSQL）の起動・疎通確認
+
+```bash
+# 1. 環境変数ファイルをテンプレートから作成（必要に応じてパスワードを変更）
+cp .env.example .env
+
+# 2. PostgreSQL コンテナを起動
+docker compose up -d
+
+# 3. 起動・ヘルスチェック状態（healthy）を確認
+docker compose ps
+
+# 4. psql で疎通確認
+docker compose exec postgres psql -U postgres -d rikon_tracker -c "SELECT version();"
+
+# 停止する場合（データはボリュームに保持されます）
+docker compose down
 ```
