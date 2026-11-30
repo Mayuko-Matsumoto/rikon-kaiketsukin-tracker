@@ -97,7 +97,7 @@ docker compose up -d
 docker compose ps
 
 # 4. psql で疎通確認
-docker compose exec postgres psql -U postgres -d rikon_tracker -c "SELECT version();"
+docker compose exec postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT version();"'
 
 # 停止する場合（データはボリュームに保持されます）
 docker compose down
