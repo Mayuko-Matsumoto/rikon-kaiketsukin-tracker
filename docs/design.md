@@ -155,6 +155,7 @@ CronバッチによるLINE通知の送信権予約と送信履歴を記録し、
     "title": "離婚解決金分割支払合意（令和8年3月〜令和9年10月）",
     "total_amount": 2000000,
     "monthly_amount": 100000,
+    "late_fee_rate": 0.146,
     "paid_total_amount": 800000,
     "remaining_amount": 1200000,
     "progress_percentage": 40.0,
@@ -173,6 +174,9 @@ CronバッチによるLINE通知の送信権予約と送信履歴を記録し、
     "legal_due_date": "2026-11-30",
     "expected_amount": 100000,
     "paid_amount": 0,
+    "late_fee_paid_amount": 0,
+    "principal_paid_amount": 0,
+    "remaining_principal_amount": 100000,
     "status": "OVERDUE",
     "overdue_days": 3,
     "late_fee_amount": 120,
@@ -365,8 +369,16 @@ GitHub Actions の定期実行（毎日朝 9:00 JST）から叩かれるバッ�
 
 ### 3.3 弁護士送付用「延滞・履行勧告依頼レポート」コピー仕様
 
-双方に代理人弁護士が付いており直接督促しづらい実運用を踏まえ、ダッシュボードの延滞警告バナー内の **`[ 📋 弁護士送付用レポートをコピー ]`** ボタンから、`GET /api/v1/contracts/:id/summary` の取得データをもとにクライアント側（Clipboard API）で以下の定型文を生成・コピーする（MVPでは専用API追加不要）。
+双方に代理人弁護士が付いており直接督促しづらい実運用を踏まえ、ダッシュボードの延滞警告バナー内の **`[ 📋 弁護士送付用レポートをコピー ]`** ボタンから、`GET /api/v1/contracts/:id/summary` の取得データをもとにクライアント側（Clipboard API）で定型文を生成・コピーする（MVPでは専用API追加不要）。
 
+#### 生成ルール（サマリー応答との対応）
+- **未払元本**: `current_payment.remaining_principal_amount`（法定充当後の `expected_amount - principal_paid_amount`）を使用する。
+- **遅延損害金の年利率表記**: 固定値（`14.6%` 等）は使用せず、`contract.late_fee_rate`（DBの `contracts.late_fee_rate` からサマリー応答へ伝播）を百分率フォーマット（例：`0.146` → `年14.6%`）して表示する。
+- **導入文面の出し分け（全額未入金 vs 一部入金・残額あり）**:
+  - `current_payment.paid_amount == 0` の場合：「下記の通り法的支払期限を超過しても着金が確認できておりません。」
+  - `current_payment.paid_amount > 0` かつ `current_payment.remaining_billing_amount > 0` の場合：「下記の通り一部入金は確認できておりますが、法的支払期限を超過した現在も未払残額が残っております。」（あわせて `■ 一部入金済額（充当内訳）` 行を出力する）
+
+#### 出力テンプレート例（全額未入金時）
 ```text
 【離婚解決金 支払遅延のご報告およびご確認依頼】
 
@@ -377,9 +389,27 @@ GitHub Actions の定期実行（毎日朝 9:00 JST）から叩かれるバッ�
 ■ 給与支給基準日（月末営業日）：2026年11月30日
 ■ 法的支払期限（調停調書記載）：2026年11月30日 23:59
 ■ 確認基準日：2026年12月03日（延滞 3日目）
-■ 未払元本：100,000円
-■ 遅延損害金（年14.6%・日割り計算）：120円
-■ 本日時点の合計未払額：100,120円
+■ 未払元本：100,000円（= current_payment.remaining_principal_amount）
+■ 遅延損害金（年14.6%・日割り計算）：120円（年利率は contract.late_fee_rate から算出）
+■ 本日時点の合計未払額：100,120円（= current_payment.remaining_billing_amount）
+■ 累計支払実績：8 / 20回 完了（支払済 800,000円 / 残元本 1,200,000円）
+```
+
+#### 出力テンプレート例（一部入金・未払残額あり時）
+```text
+【離婚解決金 支払遅延（一部未払）のご報告およびご確認依頼】
+
+お世話になっております。
+調停調書に基づく解決金の分割支払いについて、下記の通り一部入金は確認できておりますが、法的支払期限を超過した現在も未払残額が残っております。相手方代理人へのご確認・ご連絡をお願いできますでしょうか。
+
+■ 対象支払回：第9回（2026年11月分 / 全20回中）
+■ 給与支給基準日（月末営業日）：2026年11月30日
+■ 法的支払期限（調停調書記載）：2026年11月30日 23:59
+■ 確認基準日：2026年12月03日（延滞 3日目）
+■ 一部入金済額：50,000円（遅延損害金充当：120円 / 元本充当：49,880円）
+■ 未払元本：50,120円（= current_payment.remaining_principal_amount）
+■ 遅延損害金（年14.6%・日割り計算）：発生額 120円（充当済 120円 / 未払 0円、年利率は contract.late_fee_rate から算出）
+■ 本日時点の合計未払額：50,120円（= current_payment.remaining_billing_amount）
 ■ 累計支払実績：8 / 20回 完了（支払済 800,000円 / 残元本 1,200,000円）
 ```
 
@@ -447,7 +477,10 @@ stateDiagram-v2
 #### エッジケース3：Cron通知バッチの二重送信防止・再試行・回復設計（冪等性疑似コード）
 - **給料日と法的期限が同一日の場合の重複通知防止ルール**:
   - `payday == legal_due_date` の月（例：`2026-11-30（月）`）は、同日に `PAYDAY_REMIND` と `DUE_TODAY` が二重送信されないよう、**`DUE_TODAY` の1通のみ** を送信する。
-  - `PAYDAY_REMIND` は **`payday == 実行日` かつ `payday < legal_due_date`** の月（月末日が土日祝の月、例：10/30給料日・10/31法的期限）にのみ送信する。
+  - `PAYDAY_REMIND` は **`payday < legal_due_date`** の月（月末日が土日祝の月、例：5/29(金)給料日・5/31(日)法的期限）にのみ送信する。
+- **未完了 `PAYDAY_REMIND` の翌日以降における回復対象期間**:
+  - 給料日当日の `PAYDAY_REMIND` が `FAILED` または `UNKNOWN` のまま完了しなかった場合、**`payday <= 実行日 < legal_due_date`** の期間内（給料日当日〜法的支払期限の前日まで）の後続日次実行において、`notified_date == payment.payday` かつ `notification_type == 'PAYDAY_REMIND'` の既存ログ（`delivery_status IN ('FAILED', 'UNKNOWN')`）を回復・再試行対象として選出する（支払いが依然 `status == 'PENDING'` の場合のみ）。
+  - 法的支払期限当日（`実行日 == legal_due_date`）以降は、`PAYDAY_REMIND` の回復を打ち切り、**法的期限当日の `DUE_TODAY`（超過後は `OVERDUE_REMIND`）通知を維持・優先**する（同日に `PAYDAY_REMIND` と `DUE_TODAY` が重複送信されるのを防止）。
 - **原子的予約と状態区別**: LINE Messaging API を呼び出す**前**に、`notification_logs` の複合ユニーク制約 `UNIQUE (payment_id, notified_date, notification_type)` を利用して `delivery_status = 'PENDING'` で送信権を原子的に確保する。
 - **既存ログの状態別ハンドリング**:
   - `SENT`（送信成功済）または `PENDING`（他ワーカーが送信処理中）: 二重送信防止のため**スキップ**する。
@@ -458,18 +491,24 @@ stateDiagram-v2
 ```text
 関数 ExecuteDailyNotificationBatch(実行日):
   1. 通知候補の支払レコードを取得する:
-     条件A (給料日先行通知): payday == 実行日 かつ payday < legal_due_date かつ status == 'PENDING'
-     条件B (法的期限当日):   legal_due_date == 実行日 かつ status == 'PENDING'
-     条件C (法的延滞督促):   legal_due_date < 実行日 かつ status IN ('PENDING', 'OVERDUE')
+     条件A-1 (給料日先行通知・初回/同日再試行):
+       payday == 実行日 かつ payday < legal_due_date かつ status == 'PENDING'
+     条件A-2 (未完了PAYDAY_REMINDの期間内回復):
+       payday < 実行日 かつ 実行日 < legal_due_date かつ status == 'PENDING'
+       かつ notification_logs に (payment_id, notified_date=payment.payday, notification_type='PAYDAY_REMIND', delivery_status IN ('FAILED', 'UNKNOWN')) が存在する
+     条件B (法的期限当日):
+       legal_due_date == 実行日 かつ status == 'PENDING'
+     条件C (法的延滞督促):
+       legal_due_date < 実行日 かつ status IN ('PENDING', 'OVERDUE')
 
   2. 各候補レコード payment についてループ:
-     a. notification_type を決定する（優先度順・1支払1日1種別）:
-        - もし payment.legal_due_date < 実行日 -> 'OVERDUE_REMIND'
-        - もし payment.legal_due_date == 実行日 -> 'DUE_TODAY'
-        - それ以外（payment.payday == 実行日 かつ payday < legal_due_date） -> 'PAYDAY_REMIND'
+     a. (notification_type, target_notified_date) を決定する（優先度順・1支払1日1種別）:
+        - もし payment.legal_due_date < 実行日  -> ('OVERDUE_REMIND', 実行日)
+        - もし payment.legal_due_date == 実行日 -> ('DUE_TODAY', 実行日)
+        - それ以外（条件A-1 または A-2）        -> ('PAYDAY_REMIND', payment.payday)
 
-     b. [送信権の原子的予約 / 再試行判定]
-        - notification_logs に (payment.id, 実行日, notification_type) で新規 INSERT (delivery_status='PENDING', line_retry_key=新規UUID) を試みる
+     b. [送信権の原子的予約 / 再試行・回復判定]
+        - notification_logs に (payment.id, target_notified_date, notification_type) で新規 INSERT (delivery_status='PENDING', line_retry_key=新規UUID) を試みる
         - UNIQUE制約競合（既存ログあり）の場合、既存ログの delivery_status を確認:
           * 'SENT' または 'PENDING' -> スキップ（二重送信防止）
           * 'FAILED' -> WHERE delivery_status = 'FAILED' で delivery_status='PENDING', retry_count=retry_count+1, line_retry_key=新規UUID に条件付きUPDATE（更新0件ならスキップ）
