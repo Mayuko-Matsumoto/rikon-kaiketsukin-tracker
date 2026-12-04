@@ -28,7 +28,7 @@
 | **Database** | PostgreSQL 16, Docker Compose | トランザクション整合性と、複合ユニーク制約・CHECK制約による二重通知防止（冪等性担保）のため |
 | **Testing** | Go standard `testing` (`-race`) | 閏年・土日祝・タイムゾーン跨ぎ・法定充当・オーバーフロー等の境界値単体テスト徹底のため |
 | **CI/CD & Batch** | GitHub Actions | `main` への Push/PR のうち `backend/**` または `.github/workflows/backend-ci.yml` 変更時の `gofmt`・`go vet`・`go test -race` 自動実行（CI）、および定期リマインドバッチ（Cron・構築予定）のため |
-| **External API** | LINE Messaging API | 給料日・法的期限当日・延滞発生時のプッシュ通知配信（`X-Line-Retry-Key` 冪等対応）のため |
+| **External API** | LINE Messaging API | 給料日・法的期限当日・延滞発生時のプッシュ通知配信（`X-Line-Retry-Key` 冪等対応・実装予定）のため |
 
 ---
 
