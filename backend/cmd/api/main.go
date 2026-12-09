@@ -11,7 +11,9 @@ import (
 
 	"github.com/Mayuko-Matsumoto/rikon-kaiketsukin-tracker/backend/internal/config"
 	"github.com/Mayuko-Matsumoto/rikon-kaiketsukin-tracker/backend/internal/db"
+	"github.com/Mayuko-Matsumoto/rikon-kaiketsukin-tracker/backend/internal/repository"
 	"github.com/Mayuko-Matsumoto/rikon-kaiketsukin-tracker/backend/internal/router"
+	"github.com/Mayuko-Matsumoto/rikon-kaiketsukin-tracker/backend/internal/service"
 )
 
 const (
@@ -43,7 +45,13 @@ func run() error {
 	}
 	defer pool.Close()
 
-	engine, err := router.New(pool)
+	contractRepo := repository.NewPostgresContractRepository(pool)
+	summarySvc := service.NewSummaryService(contractRepo, nil)
+
+	engine, err := router.New(router.Dependencies{
+		Pinger:         pool,
+		SummaryService: summarySvc,
+	})
 	if err != nil {
 		return err
 	}
