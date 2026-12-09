@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -58,6 +59,12 @@ func (h *SummaryHandler) GetSummary(c *gin.Context) {
 			c.JSON(http.StatusNotFound, ErrorResponse{Error: "contract not found"})
 			return
 		}
+		slog.ErrorContext(
+			c.Request.Context(),
+			"failed to load contract summary",
+			"contract_id", parsedID.String(),
+			"error", err,
+		)
 		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: "failed to load contract summary"})
 		return
 	}

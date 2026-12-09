@@ -29,19 +29,21 @@ type ContractRecord struct {
 
 // PaymentRecord は payments テーブルから取得する月次支払い情報。
 type PaymentRecord struct {
-	ID                string
-	ContractID        string
-	InstallmentNumber int
-	TargetYear        int
-	TargetMonth       int
-	Payday            time.Time
-	LegalDueDate      time.Time
-	ExpectedAmount    int64
-	PaidAmount        int64
-	Status            domain.PaymentStatus
-	ReportNote        *string
-	ReportedAt        *time.Time
-	ApprovedAt        *time.Time
+	ID                  string
+	ContractID          string
+	InstallmentNumber   int
+	TargetYear          int
+	TargetMonth         int
+	Payday              time.Time
+	LegalDueDate        time.Time
+	ExpectedAmount      int64
+	PaidAmount          int64
+	LateFeePaidAmount   int64
+	PrincipalPaidAmount int64
+	Status              domain.PaymentStatus
+	ReportNote          *string
+	ReportedAt          *time.Time
+	ApprovedAt          *time.Time
 }
 
 // ContractRepository は契約および月次支払い履歴を取得するデータアクセスインターフェース。
@@ -105,6 +107,8 @@ func (r *PostgresContractRepository) GetContractWithPayments(
 			legal_due_date,
 			expected_amount,
 			paid_amount,
+			late_fee_paid_amount,
+			principal_paid_amount,
 			status,
 			report_note,
 			reported_at,
@@ -134,6 +138,8 @@ func (r *PostgresContractRepository) GetContractWithPayments(
 			&p.LegalDueDate,
 			&p.ExpectedAmount,
 			&p.PaidAmount,
+			&p.LateFeePaidAmount,
+			&p.PrincipalPaidAmount,
 			&rawStatus,
 			&p.ReportNote,
 			&p.ReportedAt,

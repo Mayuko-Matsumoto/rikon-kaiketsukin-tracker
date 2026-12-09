@@ -136,21 +136,25 @@ func TestSummaryService_GetContractSummary(t *testing.T) {
 		}
 	})
 
-	t.Run("一部入金(50,000円)の延滞3日目は民法第489条充当内訳と残額を正確に返す", func(t *testing.T) {
+	t.Run("一部入金(50,000円)の承認当日(延滞3日目)は民法第489条充当内訳と残額を正確に返す", func(t *testing.T) {
 		t.Parallel()
 
+		approvedAt := time.Date(2026, time.December, 3, 10, 0, 0, 0, jst)
 		records := []repository.PaymentRecord{
 			{
-				ID:                "d1a2b3c4-0000-4000-8000-000000000009",
-				ContractID:        baseContract.ID,
-				InstallmentNumber: 9,
-				TargetYear:        2026,
-				TargetMonth:       11,
-				Payday:            time.Date(2026, time.November, 30, 0, 0, 0, 0, time.UTC),
-				LegalDueDate:      time.Date(2026, time.November, 30, 0, 0, 0, 0, time.UTC),
-				ExpectedAmount:    100000,
-				PaidAmount:        50000,
-				Status:            domain.PaymentStatusOverdue,
+				ID:                  "d1a2b3c4-0000-4000-8000-000000000009",
+				ContractID:          baseContract.ID,
+				InstallmentNumber:   9,
+				TargetYear:          2026,
+				TargetMonth:         11,
+				Payday:              time.Date(2026, time.November, 30, 0, 0, 0, 0, time.UTC),
+				LegalDueDate:        time.Date(2026, time.November, 30, 0, 0, 0, 0, time.UTC),
+				ExpectedAmount:      100000,
+				PaidAmount:          50000,
+				LateFeePaidAmount:   120,
+				PrincipalPaidAmount: 49880,
+				Status:              domain.PaymentStatusOverdue,
+				ApprovedAt:          &approvedAt,
 			},
 		}
 
@@ -167,8 +171,91 @@ func TestSummaryService_GetContractSummary(t *testing.T) {
 		if cp == nil {
 			t.Fatalf("expected non-nil current_payment")
 		}
-		if cp.LateFeePaidAmount != 120 || cp.PrincipalPaidAmount != 49880 || cp.RemainingPrincipalAmount != 50120 || cp.RemainingBillingAmount != 50120 {
+		if cp.OverdueDays != 3 || cp.LateFeeAmount != 120 || cp.LateFeePaidAmount != 120 || cp.PrincipalPaidAmount != 49880 || cp.RemainingPrincipalAmount != 50120 || cp.RemainingBillingAmount != 50120 {
 			t.Errorf("partial appropriation mismatch: %+v", cp)
+		}
+	})
+
+	t.Run("一部入金後に追加入金なく日付が進んでも既払元本への損害金は増えず未払元本のみ加算される", func(t *testing.T) {
+		t.Parallel()
+
+		approvedAt := time.Date(2026, time.December, 3, 10, 0, 0, 0, jst)
+		records := []repository.PaymentRecord{
+			{
+				ID:                  "d1a2b3c4-0000-4000-8000-000000000009",
+				ContractID:          baseContract.ID,
+				InstallmentNumber:   9,
+				TargetYear:          2026,
+				TargetMonth:         11,
+				Payday:              time.Date(2026, time.November, 30, 0, 0, 0, 0, time.UTC),
+				LegalDueDate:        time.Date(2026, time.November, 30, 0, 0, 0, 0, time.UTC),
+				ExpectedAmount:      100000,
+				PaidAmount:          50000,
+				LateFeePaidAmount:   120,
+				PrincipalPaidAmount: 49880,
+				Status:              domain.PaymentStatusOverdue,
+				ApprovedAt:          &approvedAt,
+			},
+		}
+
+		// 承認から10日経過（延滞13日目: 2026-12-13）
+		// 追加損害金は未払元本 50,120円 × 14.6% × 10日 / 365 = 200円（全額100,000円なら400円になる）
+		svc := service.NewSummaryService(
+			stubContractRepo{contract: baseContract, payments: records},
+			func() time.Time { return time.Date(2026, time.December, 13, 10, 0, 0, 0, jst) },
+		)
+
+		got, err := svc.GetContractSummary(context.Background(), baseContract.ID)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		cp := got.CurrentPayment
+		if cp == nil {
+			t.Fatalf("expected non-nil current_payment")
+		}
+		if cp.OverdueDays != 13 || cp.LateFeeAmount != 320 || cp.RemainingPrincipalAmount != 50120 || cp.RemainingBillingAmount != 50320 {
+			t.Errorf("post-partial-payment late fee mismatch: %+v", cp)
+		}
+	})
+
+	t.Run("期日内に一部入金(50,000円)後に期日超過3日した場合は未払元本50,000円のみ損害金が発生する", func(t *testing.T) {
+		t.Parallel()
+
+		approvedAt := time.Date(2026, time.November, 25, 10, 0, 0, 0, jst)
+		records := []repository.PaymentRecord{
+			{
+				ID:                  "d1a2b3c4-0000-4000-8000-000000000009",
+				ContractID:          baseContract.ID,
+				InstallmentNumber:   9,
+				TargetYear:          2026,
+				TargetMonth:         11,
+				Payday:              time.Date(2026, time.November, 30, 0, 0, 0, 0, time.UTC),
+				LegalDueDate:        time.Date(2026, time.November, 30, 0, 0, 0, 0, time.UTC),
+				ExpectedAmount:      100000,
+				PaidAmount:          50000,
+				LateFeePaidAmount:   0,
+				PrincipalPaidAmount: 50000,
+				Status:              domain.PaymentStatusPending,
+				ApprovedAt:          &approvedAt,
+			},
+		}
+
+		// 未払元本 50,000円 × 14.6% × 3日 / 365 = 60円
+		svc := service.NewSummaryService(
+			stubContractRepo{contract: baseContract, payments: records},
+			func() time.Time { return time.Date(2026, time.December, 3, 10, 0, 0, 0, jst) },
+		)
+
+		got, err := svc.GetContractSummary(context.Background(), baseContract.ID)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		cp := got.CurrentPayment
+		if cp == nil {
+			t.Fatalf("expected non-nil current_payment")
+		}
+		if cp.OverdueDays != 3 || cp.LateFeeAmount != 60 || cp.RemainingPrincipalAmount != 50000 || cp.RemainingBillingAmount != 50060 {
+			t.Errorf("pre-due partial payment late fee mismatch: %+v", cp)
 		}
 	})
 
