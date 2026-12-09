@@ -12,8 +12,9 @@ import (
 
 	"github.com/Mayuko-Matsumoto/rikon-kaiketsukin-tracker/backend/internal/config"
 	"github.com/Mayuko-Matsumoto/rikon-kaiketsukin-tracker/backend/internal/db"
-	"github.com/Mayuko-Matsumoto/rikon-kaiketsukin-tracker/backend/internal/handler"
+	"github.com/Mayuko-Matsumoto/rikon-kaiketsukin-tracker/backend/internal/repository"
 	"github.com/Mayuko-Matsumoto/rikon-kaiketsukin-tracker/backend/internal/router"
+	"github.com/Mayuko-Matsumoto/rikon-kaiketsukin-tracker/backend/internal/service"
 )
 
 const coldStartTimeout = 10 * time.Second
@@ -22,8 +23,8 @@ const coldStartTimeout = 10 * time.Second
 type LambdaHandler func(ctx context.Context, req events.APIGatewayV2HTTPRequest) (events.APIGatewayV2HTTPResponse, error)
 
 // newLambdaHandler は既存の internal/router（Gin エンジン）を API Gateway v2 向け Lambda ハンドラへ変換する。
-func newLambdaHandler(pinger handler.Pinger) (LambdaHandler, error) {
-	engine, err := router.New(pinger)
+func newLambdaHandler(deps router.Dependencies) (LambdaHandler, error) {
+	engine, err := router.New(deps)
 	if err != nil {
 		return nil, err
 	}
@@ -51,7 +52,13 @@ func main() {
 	}
 	defer pool.Close()
 
-	h, err := newLambdaHandler(pool)
+	contractRepo := repository.NewPostgresContractRepository(pool)
+	summarySvc := service.NewSummaryService(contractRepo, nil)
+
+	h, err := newLambdaHandler(router.Dependencies{
+		Pinger:         pool,
+		SummaryService: summarySvc,
+	})
 	if err != nil {
 		log.Fatalf("failed to initialize lambda handler: %v", err)
 	}
