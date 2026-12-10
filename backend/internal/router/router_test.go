@@ -1,6 +1,7 @@
 package router_test
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"net/http/httptest"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/Mayuko-Matsumoto/rikon-kaiketsukin-tracker/backend/internal/domain"
 	"github.com/Mayuko-Matsumoto/rikon-kaiketsukin-tracker/backend/internal/router"
 	"github.com/Mayuko-Matsumoto/rikon-kaiketsukin-tracker/backend/internal/service"
 )
@@ -32,12 +34,23 @@ func (stubSummaryService) GetContractSummary(context.Context, string) (service.C
 	}, nil
 }
 
+type stubPaymentService struct{}
+
+func (stubPaymentService) ReportPayment(context.Context, string, service.ReportPaymentInput) (service.ReportPaymentResponse, error) {
+	return service.ReportPaymentResponse{Status: domain.PaymentStatusReported}, nil
+}
+
+func (stubPaymentService) ApproveOrRejectPayment(context.Context, string, service.ApprovePaymentInput) (service.ApprovePaymentResponse, error) {
+	return service.ApprovePaymentResponse{Status: domain.PaymentStatusPaid}, nil
+}
+
 func TestNew_Routes(t *testing.T) {
 	t.Parallel()
 
 	r, err := router.New(router.Dependencies{
 		Pinger:         stubPinger{},
 		SummaryService: stubSummaryService{},
+		PaymentService: stubPaymentService{},
 	})
 	if err != nil {
 		t.Fatalf("router.New returned unexpected error: %v", err)
@@ -56,6 +69,28 @@ func TestNew_Routes(t *testing.T) {
 	t.Run("GET /api/v1/contracts/:id/summary", func(t *testing.T) {
 		t.Parallel()
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/contracts/c1a2b3c4-0000-4000-8000-000000000001/summary", nil)
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want = %d (body: %s)", rec.Code, http.StatusOK, rec.Body.String())
+		}
+	})
+
+	t.Run("POST /api/v1/payments/:id/report", func(t *testing.T) {
+		t.Parallel()
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/payments/d1a2b3c4-0000-4000-8000-000000000009/report", bytes.NewBufferString(`{"note":"完了"}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want = %d (body: %s)", rec.Code, http.StatusOK, rec.Body.String())
+		}
+	})
+
+	t.Run("PATCH /api/v1/payments/:id/approve", func(t *testing.T) {
+		t.Parallel()
+		req := httptest.NewRequest(http.MethodPatch, "/api/v1/payments/d1a2b3c4-0000-4000-8000-000000000009/approve", bytes.NewBufferString(`{"action":"APPROVE","paid_amount":100000}`))
+		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		r.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {

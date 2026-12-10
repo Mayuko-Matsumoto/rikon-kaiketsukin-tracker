@@ -53,11 +53,14 @@ func main() {
 	defer pool.Close()
 
 	contractRepo := repository.NewPostgresContractRepository(pool)
+	paymentRepo := repository.NewPostgresPaymentRepository(pool)
 	summarySvc := service.NewSummaryService(contractRepo, nil)
+	paymentSvc := service.NewPaymentService(paymentRepo, nil)
 
 	h, err := newLambdaHandler(router.Dependencies{
 		Pinger:         pool,
 		SummaryService: summarySvc,
+		PaymentService: paymentSvc,
 	})
 	if err != nil {
 		log.Fatalf("failed to initialize lambda handler: %v", err)
