@@ -23,6 +23,23 @@ type paymentBillingSnapshot struct {
 	EffectiveStatus          domain.PaymentStatus
 }
 
+const secondsPerDay int64 = 86400
+
+// overdueDaysSince は法的支払期限（JST 日付）から now（JST 換算）までの経過暦日数を返す。
+// 期限以内であれば 0 を返す。
+func overdueDaysSince(legalDueJST, now time.Time) (int, error) {
+	if legalDueJST.IsZero() || now.IsZero() {
+		return 0, domain.ErrZeroTime
+	}
+	nowInJST := now.In(jstLocation)
+	dueDay := time.Date(legalDueJST.Year(), legalDueJST.Month(), legalDueJST.Day(), 0, 0, 0, 0, time.UTC)
+	nowDay := time.Date(nowInJST.Year(), nowInJST.Month(), nowInJST.Day(), 0, 0, 0, 0, time.UTC)
+	if !nowDay.After(dueDay) {
+		return 0, nil
+	}
+	return int((nowDay.Unix() - dueDay.Unix()) / secondsPerDay), nil
+}
+
 func calculatePaymentBilling(
 	rec repository.PaymentRecord,
 	annualRateBps int64,
@@ -57,13 +74,8 @@ func calculatePaymentBilling(
 	principalPaid := min(rec.PrincipalPaidAmount, rec.ExpectedAmount)
 	unpaidPrincipal := rec.ExpectedAmount - principalPaid
 
-	// 延滞日数は常に法的支払期限（legal_due_date）基準で算出
-	_, overdueDays, err := domain.CalculateLateFee(
-		rec.ExpectedAmount,
-		annualRateBps,
-		legalDueJST,
-		now,
-	)
+	// 延滞日数は損害金計算とは分離し、法的支払期限（legal_due_date）からの JST 暦日数差を直接算出する
+	overdueDays, err := overdueDaysSince(legalDueJST, now)
 	if err != nil {
 		return paymentBillingSnapshot{}, fmt.Errorf("calculate overdue days: %w", err)
 	}

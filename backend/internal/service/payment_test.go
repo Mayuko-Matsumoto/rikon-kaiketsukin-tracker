@@ -14,9 +14,10 @@ import (
 )
 
 type memPaymentRepo struct {
-	item      repository.PaymentWithRate
-	reportErr error
-	procErr   error
+	item         repository.PaymentWithRate
+	reportErr    error
+	procErr      error
+	beforeLockFn func()
 }
 
 func (m *memPaymentRepo) ReportPayment(_ context.Context, paymentID string, note *string, reportedAt time.Time) (repository.PaymentRecord, error) {
@@ -42,6 +43,9 @@ func (m *memPaymentRepo) ProcessApproval(_ context.Context, paymentID string, fn
 	}
 	if m.item.Payment.ID != paymentID {
 		return repository.PaymentRecord{}, repository.ErrPaymentNotFound
+	}
+	if m.beforeLockFn != nil {
+		m.beforeLockFn()
 	}
 	upd, err := fn(m.item)
 	if err != nil {
@@ -125,6 +129,26 @@ func TestPaymentService_ReportPayment(t *testing.T) {
 		_, err := svc.ReportPayment(context.Background(), paymentID, service.ReportPaymentInput{Note: &tooLong})
 		if !errors.Is(err, service.ErrInvalidInput) {
 			t.Fatalf("error = %v, want ErrInvalidInput", err)
+		}
+	})
+
+	t.Run("NUL文字を含むメモはErrInvalidInput", func(t *testing.T) {
+		t.Parallel()
+
+		repo := &memPaymentRepo{
+			item: repository.PaymentWithRate{
+				Payment: repository.PaymentRecord{ID: paymentID, Status: domain.PaymentStatusPending},
+			},
+		}
+		svc := service.NewPaymentService(repo, func() time.Time { return now })
+		withNul := "振込完了\x00メモ"
+
+		_, err := svc.ReportPayment(context.Background(), paymentID, service.ReportPaymentInput{Note: &withNul})
+		if !errors.Is(err, service.ErrInvalidInput) {
+			t.Fatalf("error = %v, want ErrInvalidInput", err)
+		}
+		if repo.item.Payment.Status != domain.PaymentStatusPending {
+			t.Errorf("status should remain PENDING on invalid note, got %s", repo.item.Payment.Status)
 		}
 	})
 }
@@ -335,6 +359,46 @@ func TestPaymentService_ApproveOrRejectPayment(t *testing.T) {
 		}
 		if repo.item.Payment.LateFeeCarryoverAmount != 0 || repo.item.Payment.LateFeePaidAmount != 340 || repo.item.Payment.PrincipalPaidAmount != 100000 {
 			t.Fatalf("3rd persisted state = %+v", repo.item.Payment)
+		}
+	})
+
+	t.Run("時計は行ロック取得後のコールバック内で1度だけ評価される", func(t *testing.T) {
+		t.Parallel()
+
+		current := time.Date(2026, time.November, 30, 23, 59, 59, 0, jst)
+		clockCalls := 0
+		repo := &memPaymentRepo{
+			item: repository.PaymentWithRate{
+				LateFeeRateBps: 1460,
+				Payment: repository.PaymentRecord{
+					ID:             paymentID,
+					LegalDueDate:   dueDateUTC,
+					ExpectedAmount: 100000,
+					Status:         domain.PaymentStatusReported,
+				},
+			},
+			// ロック待ちの間に日付が 12/1 00:00:01 JST へ進んだシナリオを再現
+			beforeLockFn: func() {
+				current = time.Date(2026, time.December, 1, 0, 0, 1, 0, jst)
+			},
+		}
+
+		svc := service.NewPaymentService(repo, func() time.Time {
+			clockCalls++
+			return current
+		})
+		res, err := svc.ApproveOrRejectPayment(context.Background(), paymentID, service.ApprovePaymentInput{
+			Action: service.ApprovalActionReject,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if clockCalls != 1 {
+			t.Errorf("clock calls = %d, want 1", clockCalls)
+		}
+		// ロック取得後（12/1）の時刻が使われるため OVERDUE・1日分損害金40円加算の100,040円となること
+		if res.Status != domain.PaymentStatusOverdue || res.RemainingBillingAmount != 100040 {
+			t.Errorf("response = %+v, want OVERDUE & remaining=100040", res)
 		}
 	})
 

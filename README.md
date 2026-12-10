@@ -143,13 +143,32 @@ docker compose down
 
 ### 3. DB マイグレーションの適用・ロールバック
 
+#### 新規環境（初期構築時：全マイグレーションを順番に適用）
 ```bash
-# 適用（up）
-docker compose exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < backend/migrations/000001_init_schema.up.sql
+# 000001 -> 000002 -> 000003 の順に適用
+for f in \
+  backend/migrations/000001_init_schema.up.sql \
+  backend/migrations/000002_add_payment_appropriation_columns.up.sql \
+  backend/migrations/000003_add_payment_late_fee_carryover.up.sql; do
+  docker compose exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < "$f"
+done
 
-# テーブル確認
-docker compose exec postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "\dt"'
+# テーブル・列確認
+docker compose exec postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "\d payments"'
+```
 
-# ロールバック（down）
-docker compose exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < backend/migrations/000001_init_schema.down.sql
+#### 既存環境（`000002` まで適用済みの場合：新版アプリ起動前に `000003` を適用）
+```bash
+# 新版の起動前に late_fee_carryover_amount 列を追加
+docker compose exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < backend/migrations/000003_add_payment_late_fee_carryover.up.sql
+```
+
+#### ロールバック（down：適用と逆順に実行）
+```bash
+for f in \
+  backend/migrations/000003_add_payment_late_fee_carryover.down.sql \
+  backend/migrations/000002_add_payment_appropriation_columns.down.sql \
+  backend/migrations/000001_init_schema.down.sql; do
+  docker compose exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < "$f"
+done
 ```

@@ -91,6 +91,9 @@ func (s *PaymentService) ReportPayment(
 
 	var normalizedNote *string
 	if input.Note != nil {
+		if strings.ContainsRune(*input.Note, '\x00') {
+			return ReportPaymentResponse{}, fmt.Errorf("%w: note must not contain NUL character", ErrInvalidInput)
+		}
 		trimmed := strings.TrimSpace(*input.Note)
 		if utf8.RuneCountInString(trimmed) > maxReportNoteRunes {
 			return ReportPaymentResponse{}, fmt.Errorf("%w: note must be <= %d characters", ErrInvalidInput, maxReportNoteRunes)
@@ -143,10 +146,12 @@ func (s *PaymentService) ApproveOrRejectPayment(
 		return ApprovePaymentResponse{}, fmt.Errorf("%w: action must be APPROVE or REJECT", ErrInvalidInput)
 	}
 
-	now := s.now().In(jstLocation)
 	var remainingBilling int64
 
 	updated, err := s.repo.ProcessApproval(ctx, paymentID, func(item repository.PaymentWithRate) (repository.ApprovalUpdate, error) {
+		// 行ロック取得後に現在時刻を1度だけ読み、請求計算・状態判定・更新日時のすべてで同一時刻を使用する
+		now := s.now().In(jstLocation)
+
 		rec := item.Payment
 		if rec.Status != domain.PaymentStatusReported {
 			return repository.ApprovalUpdate{}, fmt.Errorf(
