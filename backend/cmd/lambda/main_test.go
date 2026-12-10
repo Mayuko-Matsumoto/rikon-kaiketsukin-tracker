@@ -10,6 +10,7 @@ import (
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/gin-gonic/gin"
 
+	"github.com/Mayuko-Matsumoto/rikon-kaiketsukin-tracker/backend/internal/domain"
 	"github.com/Mayuko-Matsumoto/rikon-kaiketsukin-tracker/backend/internal/handler"
 	"github.com/Mayuko-Matsumoto/rikon-kaiketsukin-tracker/backend/internal/router"
 	"github.com/Mayuko-Matsumoto/rikon-kaiketsukin-tracker/backend/internal/service"
@@ -135,5 +136,73 @@ func TestNewLambdaHandler_SummaryRoute(t *testing.T) {
 	}
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, want = %d (body: %s)", resp.StatusCode, http.StatusOK, resp.Body)
+	}
+}
+
+type stubPaymentMutator struct{}
+
+func (stubPaymentMutator) ReportPayment(context.Context, string, service.ReportPaymentInput) (service.ReportPaymentResponse, error) {
+	return service.ReportPaymentResponse{
+		ID:     "d1a2b3c4-0000-4000-8000-000000000009",
+		Status: domain.PaymentStatusReported,
+	}, nil
+}
+
+func (stubPaymentMutator) ApproveOrRejectPayment(context.Context, string, service.ApprovePaymentInput) (service.ApprovePaymentResponse, error) {
+	return service.ApprovePaymentResponse{
+		ID:     "d1a2b3c4-0000-4000-8000-000000000009",
+		Status: domain.PaymentStatusPaid,
+	}, nil
+}
+
+func TestNewLambdaHandler_PaymentRoutes(t *testing.T) {
+	t.Parallel()
+
+	h, err := newLambdaHandler(router.Dependencies{
+		Pinger:         mockPinger{},
+		PaymentService: stubPaymentMutator{},
+	})
+	if err != nil {
+		t.Fatalf("newLambdaHandler returned error: %v", err)
+	}
+
+	reportReq := events.APIGatewayV2HTTPRequest{
+		Version: "2.0",
+		RawPath: "/api/v1/payments/d1a2b3c4-0000-4000-8000-000000000009/report",
+		Headers: map[string]string{"content-type": "application/json"},
+		Body:    `{"note":"振込完了"}`,
+		RequestContext: events.APIGatewayV2HTTPRequestContext{
+			HTTP: events.APIGatewayV2HTTPRequestContextHTTPDescription{
+				Method: http.MethodPost,
+				Path:   "/api/v1/payments/d1a2b3c4-0000-4000-8000-000000000009/report",
+			},
+		},
+	}
+	reportResp, err := h(context.Background(), reportReq)
+	if err != nil {
+		t.Fatalf("report handler returned unexpected error: %v", err)
+	}
+	if reportResp.StatusCode != http.StatusOK {
+		t.Fatalf("report status = %d, want = %d (body: %s)", reportResp.StatusCode, http.StatusOK, reportResp.Body)
+	}
+
+	approveReq := events.APIGatewayV2HTTPRequest{
+		Version: "2.0",
+		RawPath: "/api/v1/payments/d1a2b3c4-0000-4000-8000-000000000009/approve",
+		Headers: map[string]string{"content-type": "application/json"},
+		Body:    `{"action":"APPROVE","paid_amount":100000}`,
+		RequestContext: events.APIGatewayV2HTTPRequestContext{
+			HTTP: events.APIGatewayV2HTTPRequestContextHTTPDescription{
+				Method: http.MethodPatch,
+				Path:   "/api/v1/payments/d1a2b3c4-0000-4000-8000-000000000009/approve",
+			},
+		},
+	}
+	approveResp, err := h(context.Background(), approveReq)
+	if err != nil {
+		t.Fatalf("approve handler returned unexpected error: %v", err)
+	}
+	if approveResp.StatusCode != http.StatusOK {
+		t.Fatalf("approve status = %d, want = %d (body: %s)", approveResp.StatusCode, http.StatusOK, approveResp.Body)
 	}
 }

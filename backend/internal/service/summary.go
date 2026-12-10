@@ -145,64 +145,16 @@ func (s *SummaryService) GetContractSummary(ctx context.Context, contractID stri
 		paydayJST := toJSTDate(rec.Payday)
 		legalDueJST := toJSTDate(rec.LegalDueDate)
 
-		effectiveStatus := rec.Status
+		snap, err := calculatePaymentBilling(rec, contract.LateFeeRateBps, now)
+		if err != nil {
+			return ContractSummaryResponse{}, fmt.Errorf("calculate billing for installment %d: %w", rec.InstallmentNumber, err)
+		}
 
 		if rec.Status == domain.PaymentStatusPaid {
 			paidInstallments++
-			paidTotalAmount += rec.ExpectedAmount
+			paidTotalAmount += snap.PrincipalPaidAmount
 		} else {
-			// 承認済みの元本充当額を除いた未払元本を損害金の計算基礎とする
-			principalPaid := min(rec.PrincipalPaidAmount, rec.ExpectedAmount)
-			unpaidPrincipal := rec.ExpectedAmount - principalPaid
-
-			// 延滞日数は常に法的支払期限（legal_due_date）基準で算出
-			_, overdueDays, err := domain.CalculateLateFee(
-				unpaidPrincipal,
-				contract.LateFeeRateBps,
-				legalDueJST,
-				now,
-			)
-			if err != nil {
-				return ContractSummaryResponse{}, fmt.Errorf("calculate overdue days for installment %d: %w", rec.InstallmentNumber, err)
-			}
-
-			// 既払元本への損害金二重計上を防ぐため、承認済みの充当がある場合は
-			// max(legal_due_date, approved_at) 以降の経過日数のみ未払元本へ新規加算する
-			accrualBase := legalDueJST
-			if rec.ApprovedAt != nil && (rec.LateFeePaidAmount > 0 || rec.PrincipalPaidAmount > 0) {
-				approvedDay := toJSTDate(rec.ApprovedAt.In(jstLocation))
-				if approvedDay.After(accrualBase) {
-					accrualBase = approvedDay
-				}
-			}
-
-			additionalLateFee, _, err := domain.CalculateLateFee(
-				unpaidPrincipal,
-				contract.LateFeeRateBps,
-				accrualBase,
-				now,
-			)
-			if err != nil {
-				return ContractSummaryResponse{}, fmt.Errorf("calculate late fee for installment %d: %w", rec.InstallmentNumber, err)
-			}
-
-			totalLateFee := rec.LateFeePaidAmount + additionalLateFee
-			remainingBilling := unpaidPrincipal + additionalLateFee
-			totalBilling := rec.ExpectedAmount + totalLateFee
-
-			paidTotalAmount += principalPaid
-
-			// REPORTED は債権者が差し戻すまでステータスを維持（docs/design.md 4.2 エッジケース1）
-			if rec.Status != domain.PaymentStatusReported {
-				switch {
-				case remainingBilling == 0:
-					effectiveStatus = domain.PaymentStatusPaid
-				case overdueDays > 0:
-					effectiveStatus = domain.PaymentStatusOverdue
-				default:
-					effectiveStatus = domain.PaymentStatusPending
-				}
-			}
+			paidTotalAmount += snap.PrincipalPaidAmount
 
 			// 最初の未完済回を current_payment として選出する
 			if currentPayment == nil {
@@ -215,14 +167,14 @@ func (s *SummaryService) GetContractSummary(ctx context.Context, contractID stri
 					LegalDueDate:             legalDueJST.Format(dateLayout),
 					ExpectedAmount:           rec.ExpectedAmount,
 					PaidAmount:               rec.PaidAmount,
-					LateFeePaidAmount:        rec.LateFeePaidAmount,
-					PrincipalPaidAmount:      principalPaid,
-					RemainingPrincipalAmount: unpaidPrincipal,
-					Status:                   effectiveStatus,
-					OverdueDays:              overdueDays,
-					LateFeeAmount:            totalLateFee,
-					TotalBillingAmount:       totalBilling,
-					RemainingBillingAmount:   remainingBilling,
+					LateFeePaidAmount:        snap.LateFeePaidAmount,
+					PrincipalPaidAmount:      snap.PrincipalPaidAmount,
+					RemainingPrincipalAmount: snap.RemainingPrincipalAmount,
+					Status:                   snap.EffectiveStatus,
+					OverdueDays:              snap.OverdueDays,
+					LateFeeAmount:            snap.TotalLateFeeAmount,
+					TotalBillingAmount:       snap.TotalBillingAmount,
+					RemainingBillingAmount:   snap.RemainingBillingAmount,
 					ReportNote:               rec.ReportNote,
 					ReportedAt:               toJSTTimePtr(rec.ReportedAt),
 				}
@@ -238,7 +190,7 @@ func (s *SummaryService) GetContractSummary(ctx context.Context, contractID stri
 			LegalDueDate:      legalDueJST.Format(dateLayout),
 			ExpectedAmount:    rec.ExpectedAmount,
 			PaidAmount:        rec.PaidAmount,
-			Status:            effectiveStatus,
+			Status:            snap.EffectiveStatus,
 			ReportNote:        rec.ReportNote,
 			ReportedAt:        toJSTTimePtr(rec.ReportedAt),
 			ApprovedAt:        toJSTTimePtr(rec.ApprovedAt),
