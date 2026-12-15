@@ -29,22 +29,29 @@ func TestLoadFromLookup(t *testing.T) {
 				"DATABASE_URL": "postgres://postgres:secret@127.0.0.1:5439/rikon_tracker?sslmode=disable",
 			},
 			want: config.Config{
-				DatabaseURL: "postgres://postgres:secret@127.0.0.1:5439/rikon_tracker?sslmode=disable",
-				Port:        "8080",
-				DBMaxConns:  5,
+				DatabaseURL:    "postgres://postgres:secret@127.0.0.1:5439/rikon_tracker?sslmode=disable",
+				Port:           "8080",
+				DBMaxConns:     5,
+				LineAPIBaseURL: "https://api.line.me",
 			},
 		},
 		{
-			name: "Lambda向けにDB_MAX_CONNS=2とカスタムPORTを指定",
+			name: "Lambda向けにDB_MAX_CONNS=2とカスタムPORT・バッチ/LINE設定を指定",
 			env: map[string]string{
-				"DATABASE_URL": "postgres://user:pass@127.0.0.1:5432/db",
-				"PORT":         "9090",
-				"DB_MAX_CONNS": "2",
+				"DATABASE_URL":              "postgres://user:pass@127.0.0.1:5432/db",
+				"PORT":                      "9090",
+				"DB_MAX_CONNS":              "2",
+				"BATCH_SECRET":              "super-secret",
+				"LINE_CHANNEL_ACCESS_TOKEN": "line-token-123",
+				"LINE_API_BASE_URL":         "https://line-mock.example.com/",
 			},
 			want: config.Config{
-				DatabaseURL: "postgres://user:pass@127.0.0.1:5432/db",
-				Port:        "9090",
-				DBMaxConns:  2,
+				DatabaseURL:            "postgres://user:pass@127.0.0.1:5432/db",
+				Port:                   "9090",
+				DBMaxConns:             2,
+				BatchSecret:            "super-secret",
+				LineChannelAccessToken: "line-token-123",
+				LineAPIBaseURL:         "https://line-mock.example.com",
 			},
 		},
 		{
@@ -83,6 +90,59 @@ func TestLoadFromLookup(t *testing.T) {
 				"DB_MAX_CONNS": "101",
 			},
 			wantErr: config.ErrInvalidDBMaxConns,
+		},
+		{
+			name: "異常系: LINE_API_BASE_URLが不正なスキーム",
+			env: map[string]string{
+				"DATABASE_URL":      "postgres://user:pass@127.0.0.1:5432/db",
+				"LINE_API_BASE_URL": "ftp://invalid.example.com",
+			},
+			wantErr: config.ErrInvalidLineAPIBaseURL,
+		},
+		{
+			name: "異常系: LINE_API_BASE_URLに資格情報やクエリを含む",
+			env: map[string]string{
+				"DATABASE_URL":      "postgres://user:pass@127.0.0.1:5432/db",
+				"LINE_API_BASE_URL": "https://user:secret@api.line.me?foo=bar",
+			},
+			wantErr: config.ErrInvalidLineAPIBaseURL,
+		},
+		{
+			name: "異常系: LINE_API_BASE_URLに空のクエリ(?)",
+			env: map[string]string{
+				"DATABASE_URL":      "postgres://user:pass@127.0.0.1:5432/db",
+				"LINE_API_BASE_URL": "https://api.line.me?",
+			},
+			wantErr: config.ErrInvalidLineAPIBaseURL,
+		},
+		{
+			name: "異常系: LINE_API_BASE_URLに空のフラグメント(#)",
+			env: map[string]string{
+				"DATABASE_URL":      "postgres://user:pass@127.0.0.1:5432/db",
+				"LINE_API_BASE_URL": "https://api.line.me#",
+			},
+			wantErr: config.ErrInvalidLineAPIBaseURL,
+		},
+		{
+			name: "異常系: LINE_API_BASE_URLのホスト名が空(ポートのみ)",
+			env: map[string]string{
+				"DATABASE_URL":      "postgres://user:pass@127.0.0.1:5432/db",
+				"LINE_API_BASE_URL": "https://:8443",
+			},
+			wantErr: config.ErrInvalidLineAPIBaseURL,
+		},
+		{
+			name: "正常系: パス付きLINE_API_BASE_URLは許可される",
+			env: map[string]string{
+				"DATABASE_URL":      "postgres://user:pass@127.0.0.1:5432/db",
+				"LINE_API_BASE_URL": "https://proxy.example.com/line/",
+			},
+			want: config.Config{
+				DatabaseURL:    "postgres://user:pass@127.0.0.1:5432/db",
+				Port:           "8080",
+				DBMaxConns:     5,
+				LineAPIBaseURL: "https://proxy.example.com/line",
+			},
 		},
 	}
 

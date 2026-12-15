@@ -44,6 +44,15 @@ func (stubPaymentService) ApproveOrRejectPayment(context.Context, string, servic
 	return service.ApprovePaymentResponse{Status: domain.PaymentStatusPaid}, nil
 }
 
+type stubNotifyService struct{}
+
+func (stubNotifyService) ExecuteDailyNotificationBatch(context.Context, service.NotifyBatchInput) (service.NotifyBatchResponse, error) {
+	return service.NotifyBatchResponse{
+		ExecutedDate:      "2026-10-30",
+		SentNotifications: []service.SentNotificationItem{},
+	}, nil
+}
+
 func TestNew_Routes(t *testing.T) {
 	t.Parallel()
 
@@ -51,6 +60,8 @@ func TestNew_Routes(t *testing.T) {
 		Pinger:         stubPinger{},
 		SummaryService: stubSummaryService{},
 		PaymentService: stubPaymentService{},
+		NotifyService:  stubNotifyService{},
+		BatchSecret:    "test-batch-secret",
 	})
 	if err != nil {
 		t.Fatalf("router.New returned unexpected error: %v", err)
@@ -95,6 +106,25 @@ func TestNew_Routes(t *testing.T) {
 		r.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, want = %d (body: %s)", rec.Code, http.StatusOK, rec.Body.String())
+		}
+	})
+
+	t.Run("POST /api/v1/batch/notify（未認証は401、X-Batch-Secret一致で200）", func(t *testing.T) {
+		t.Parallel()
+		unauthReq := httptest.NewRequest(http.MethodPost, "/api/v1/batch/notify", nil)
+		unauthRec := httptest.NewRecorder()
+		r.ServeHTTP(unauthRec, unauthReq)
+		if unauthRec.Code != http.StatusUnauthorized {
+			t.Fatalf("unauth status = %d, want = %d", unauthRec.Code, http.StatusUnauthorized)
+		}
+
+		authReq := httptest.NewRequest(http.MethodPost, "/api/v1/batch/notify", bytes.NewBufferString(`{"target_date":"2026-10-30"}`))
+		authReq.Header.Set("Content-Type", "application/json")
+		authReq.Header.Set("X-Batch-Secret", "test-batch-secret")
+		authRec := httptest.NewRecorder()
+		r.ServeHTTP(authRec, authReq)
+		if authRec.Code != http.StatusOK {
+			t.Fatalf("auth status = %d, want = %d (body: %s)", authRec.Code, http.StatusOK, authRec.Body.String())
 		}
 	})
 }

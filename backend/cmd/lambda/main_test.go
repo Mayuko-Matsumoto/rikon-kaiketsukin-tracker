@@ -206,3 +206,51 @@ func TestNewLambdaHandler_PaymentRoutes(t *testing.T) {
 		t.Fatalf("approve status = %d, want = %d (body: %s)", approveResp.StatusCode, http.StatusOK, approveResp.Body)
 	}
 }
+
+type stubBatchNotifier struct{}
+
+func (stubBatchNotifier) ExecuteDailyNotificationBatch(context.Context, service.NotifyBatchInput) (service.NotifyBatchResponse, error) {
+	return service.NotifyBatchResponse{
+		ExecutedDate:      "2026-10-30",
+		ProcessedCount:    0,
+		SentNotifications: []service.SentNotificationItem{},
+		SkippedCount:      0,
+	}, nil
+}
+
+func TestNewLambdaHandler_BatchNotifyRoute(t *testing.T) {
+	t.Parallel()
+
+	h, err := newLambdaHandler(router.Dependencies{
+		Pinger:        mockPinger{},
+		NotifyService: stubBatchNotifier{},
+		BatchSecret:   "lambda-batch-secret",
+	})
+	if err != nil {
+		t.Fatalf("newLambdaHandler returned error: %v", err)
+	}
+
+	req := events.APIGatewayV2HTTPRequest{
+		Version: "2.0",
+		RawPath: "/api/v1/batch/notify",
+		Headers: map[string]string{
+			"content-type":   "application/json",
+			"x-batch-secret": "lambda-batch-secret",
+		},
+		Body: `{"target_date":"2026-10-30"}`,
+		RequestContext: events.APIGatewayV2HTTPRequestContext{
+			HTTP: events.APIGatewayV2HTTPRequestContextHTTPDescription{
+				Method: http.MethodPost,
+				Path:   "/api/v1/batch/notify",
+			},
+		},
+	}
+
+	resp, err := h(context.Background(), req)
+	if err != nil {
+		t.Fatalf("batch handler returned unexpected error: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("batch status = %d, want = %d (body: %s)", resp.StatusCode, http.StatusOK, resp.Body)
+	}
+}

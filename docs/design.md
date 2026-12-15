@@ -484,8 +484,8 @@ stateDiagram-v2
 - **原子的予約と状態区別**: LINE Messaging API を呼び出す**前**に、`notification_logs` の複合ユニーク制約 `UNIQUE (payment_id, notified_date, notification_type)` を利用して `delivery_status = 'PENDING'` で送信権を原子的に確保する。
 - **既存ログの状態別ハンドリング**:
   - `SENT`（送信成功済）または `PENDING`（他ワーカーが送信処理中）: 二重送信防止のため**スキップ**する。
-  - `FAILED`（明示的な送信失敗）: **再試行対象**として扱い、`WHERE id = log.id AND delivery_status = 'FAILED'` の条件付きUPDATEで `delivery_status = 'PENDING'`, `retry_count = retry_count + 1`, `line_retry_key = 新規UUID`, `updated_at = NOW()` に更新して送信権を再確保する。
-  - `UNKNOWN`（通信タイムアウト等で送信結果が不明）: **回復対象**として扱い、新規キーを発行せず**既存ログに保存されている同一の `line_retry_key`（UUID）を維持**したまま `WHERE id = log.id AND delivery_status = 'UNKNOWN'` で `delivery_status = 'PENDING'`, `retry_count = retry_count + 1` に更新する。LINE Messaging API 呼び出し時に `X-Line-Retry-Key: <line_retry_key>` ヘッダーを付与することで、LINE API側の冪等性保証により「前回すでに到達していた場合は二重配信せず `409 Conflict`（到達済として `SENT` へ回復）、未到達だった場合は通常配信（`200 OK` で `SENT` へ更新）」と安全に復旧できる。
+  - `FAILED`（4xx 等の明示的な拒否・リダイレクト応答）: **再試行対象**として扱い、`WHERE id = log.id AND delivery_status = 'FAILED'` の条件付きUPDATEで `delivery_status = 'PENDING'`, `retry_count = retry_count + 1`, `line_retry_key = 新規UUID`, `retry_key_issued_at = NOW()`, `updated_at = NOW()` に更新して送信権を再確保する。
+  - `UNKNOWN`（HTTP 5xx や通信タイムアウト等で送信受理可否が不明）およびリース期限切れの `PENDING`（異常終了したワーカーの残留）: **回復対象**として扱い、初回発行時刻（`retry_key_issued_at`）から **24 時間以内** の場合に限り、新規キーを発行せず**既存ログに保存されている同一の `line_retry_key`（UUID）と本文を維持**したまま再送する。LINE Messaging API 呼び出し時に `X-Line-Retry-Key: <line_retry_key>` ヘッダーを付与することで、LINE API側の冪等性保証により「前回すでに到達していた場合は二重配信せず `409 Conflict`（到達済として `SENT` へ回復）、未到達だった場合は通常配信（`200 OK` で `SENT` へ更新）」と安全に復旧できる。24 時間を超過した `UNKNOWN` / 期限切れ `PENDING` は自動再送せず `NEEDS_RECONCILIATION` として手動照合を促す。
 - **延滞ステータス更新時の競合防止**: 取得時の状態だけで更新せず、書き込み時点でも `WHERE id = payment.id AND status = 'PENDING' AND legal_due_date < 実行日` の条件付き更新（または `SELECT ... FOR UPDATE` 行ロック）で検証する。報告・承認により `PAID`（または `REPORTED`）へ遷移していた支払いは、延滞更新および督促通知の対象から除外する。
 
 ```text
@@ -526,9 +526,9 @@ stateDiagram-v2
         - ヘッダー X-Line-Retry-Key に log.line_retry_key を設定し、LINE Messaging API でメッセージを送信
         - レスポンスが 200 OK または 409 Conflict（同一Retry-Keyで到達済）の場合:
             UPDATE notification_logs SET delivery_status = 'SENT', updated_at = NOW() WHERE id = log.id
-        - レスポンスが 4xx/5xx 等の明示的エラーの場合:
+        - レスポンスが 3xx / 4xx（409 除く）等の明示的拒否の場合:
             UPDATE notification_logs SET delivery_status = 'FAILED', updated_at = NOW() WHERE id = log.id
-        - ネットワークタイムアウト等で送信成否が不明な場合:
+        - レスポンスが 5xx またはネットワークタイムアウト等で受理可否が不明な場合:
             UPDATE notification_logs SET delivery_status = 'UNKNOWN', updated_at = NOW() WHERE id = log.id
 ```
 

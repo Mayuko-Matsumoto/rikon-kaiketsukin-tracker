@@ -11,6 +11,7 @@ import (
 
 	"github.com/Mayuko-Matsumoto/rikon-kaiketsukin-tracker/backend/internal/config"
 	"github.com/Mayuko-Matsumoto/rikon-kaiketsukin-tracker/backend/internal/db"
+	"github.com/Mayuko-Matsumoto/rikon-kaiketsukin-tracker/backend/internal/line"
 	"github.com/Mayuko-Matsumoto/rikon-kaiketsukin-tracker/backend/internal/repository"
 	"github.com/Mayuko-Matsumoto/rikon-kaiketsukin-tracker/backend/internal/router"
 	"github.com/Mayuko-Matsumoto/rikon-kaiketsukin-tracker/backend/internal/service"
@@ -19,7 +20,7 @@ import (
 const (
 	readHeaderTimeout = 5 * time.Second
 	readTimeout       = 10 * time.Second
-	writeTimeout      = 15 * time.Second
+	writeTimeout      = 30 * time.Second
 	idleTimeout       = 60 * time.Second
 	shutdownTimeout   = 10 * time.Second
 )
@@ -47,13 +48,22 @@ func run() error {
 
 	contractRepo := repository.NewPostgresContractRepository(pool)
 	paymentRepo := repository.NewPostgresPaymentRepository(pool)
+	notifyRepo := repository.NewPostgresNotificationRepository(pool)
 	summarySvc := service.NewSummaryService(contractRepo, nil)
 	paymentSvc := service.NewPaymentService(paymentRepo, nil)
+
+	var lineClient line.Client
+	if cfg.LineChannelAccessToken != "" {
+		lineClient = line.NewHTTPClient(cfg.LineAPIBaseURL, cfg.LineChannelAccessToken, nil)
+	}
+	notifySvc := service.NewNotifyService(notifyRepo, lineClient, nil)
 
 	engine, err := router.New(router.Dependencies{
 		Pinger:         pool,
 		SummaryService: summarySvc,
 		PaymentService: paymentSvc,
+		NotifyService:  notifySvc,
+		BatchSecret:    cfg.BatchSecret,
 	})
 	if err != nil {
 		return err
