@@ -72,7 +72,8 @@ func (s *NotifyService) ExecuteDailyNotificationBatch(
 	}
 
 	now := s.now().In(jstLocation)
-	targetDay := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, jstLocation)
+	todayJST := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, jstLocation)
+	targetDay := todayJST
 	if input.TargetDate != nil && *input.TargetDate != "" {
 		if strings.ContainsRune(*input.TargetDate, '\x00') {
 			return NotifyBatchResponse{}, fmt.Errorf("%w: target_date must not contain NUL character", ErrInvalidInput)
@@ -85,11 +86,14 @@ func (s *NotifyService) ExecuteDailyNotificationBatch(
 		if err != nil || parsed.Year() < 1 {
 			return NotifyBatchResponse{}, fmt.Errorf("%w: target_date must be YYYY-MM-DD", ErrInvalidInput)
 		}
+		if parsed.After(todayJST) {
+			return NotifyBatchResponse{}, fmt.Errorf("%w: target_date must not be in the future", ErrInvalidInput)
+		}
 		targetDay = parsed
 	}
 	targetDateStr := targetDay.Format(dateLayout)
 
-	candidates, err := s.repo.FindNotificationCandidates(ctx, targetDateStr)
+	candidates, err := s.repo.FindNotificationCandidates(ctx, targetDateStr, now)
 	if err != nil {
 		return NotifyBatchResponse{}, fmt.Errorf("find notification candidates: %w", err)
 	}
@@ -139,6 +143,21 @@ func (s *NotifyService) ExecuteDailyNotificationBatch(
 		if err != nil {
 			return NotifyBatchResponse{}, fmt.Errorf("reserve notification for payment %s: %w", cand.Payment.ID, err)
 		}
+		if reservation.NeedsReconciliation {
+			slog.WarnContext(
+				ctx,
+				"notification retry key expired (over 24h); manual reconciliation required",
+				"payment_id", cand.Payment.ID,
+				"log_id", reservation.LogID,
+				"notification_type", string(notifType),
+			)
+			sentItems = append(sentItems, SentNotificationItem{
+				PaymentID:        cand.Payment.ID,
+				NotificationType: notifType,
+				DeliveryStatus:   repository.DeliveryStatusNeedsReconciliation,
+			})
+			continue
+		}
 		if !reservation.Reserved {
 			skippedCount++
 			continue
@@ -148,7 +167,7 @@ func (s *NotifyService) ExecuteDailyNotificationBatch(
 		verifyNow := s.now().In(jstLocation)
 		verification, err := s.repo.VerifyAndMarkOverdue(ctx, cand.Payment.ID, targetDateStr, verifyNow)
 		if err != nil {
-			if revertErr := s.repo.RevertReservation(ctx, reservation.LogID, reservation.PreviousStatus, s.now().In(jstLocation)); revertErr != nil {
+			if revertErr := s.repo.RevertReservation(ctx, reservation.LogID, reservation.LeaseOwner, reservation.PreviousStatus, s.now().In(jstLocation)); revertErr != nil {
 				slog.ErrorContext(
 					ctx,
 					"failed to revert reservation after verification error",
@@ -161,7 +180,7 @@ func (s *NotifyService) ExecuteDailyNotificationBatch(
 			return NotifyBatchResponse{}, fmt.Errorf("verify payment %s before notify: %w", cand.Payment.ID, err)
 		}
 		if !verification.Eligible {
-			if revertErr := s.repo.RevertReservation(ctx, reservation.LogID, reservation.PreviousStatus, s.now().In(jstLocation)); revertErr != nil {
+			if revertErr := s.repo.RevertReservation(ctx, reservation.LogID, reservation.LeaseOwner, reservation.PreviousStatus, s.now().In(jstLocation)); revertErr != nil {
 				slog.ErrorContext(
 					ctx,
 					"failed to revert reservation for ineligible payment",
@@ -176,14 +195,15 @@ func (s *NotifyService) ExecuteDailyNotificationBatch(
 		}
 
 		// Step d: X-Line-Retry-Key 付きで LINE Messaging API 呼び出し
-		// UNKNOWN 回復時は同一リトライキー・同一本文を維持し、それ以外は FOR UPDATE で取得した最新残額から本文を再生成する
+		// UNKNOWN / 期限切れ PENDING 回復時は同一リトライキー・同一本文を維持し、
+		// それ以外は FOR UPDATE で取得した最新残額から本文を再生成し、LINE 呼び出し前に DB へ確定保存する
 		messageToSend := reservation.MessageBody
-		if reservation.PreviousStatus != repository.DeliveryStatusUnknown {
+		if !reservation.ReuseOriginalBody {
 			latestCand := cand
 			latestCand.Payment = verification.Payment
 			latestBody, err := buildNotificationMessage(latestCand, notifType, targetDay)
 			if err != nil {
-				if revertErr := s.repo.RevertReservation(ctx, reservation.LogID, reservation.PreviousStatus, s.now().In(jstLocation)); revertErr != nil {
+				if revertErr := s.repo.RevertReservation(ctx, reservation.LogID, reservation.LeaseOwner, reservation.PreviousStatus, s.now().In(jstLocation)); revertErr != nil {
 					slog.ErrorContext(
 						ctx,
 						"failed to revert reservation after latest message build error",
@@ -196,6 +216,19 @@ func (s *NotifyService) ExecuteDailyNotificationBatch(
 				return NotifyBatchResponse{}, fmt.Errorf("build latest notification message for payment %s: %w", cand.Payment.ID, err)
 			}
 			messageToSend = latestBody
+			if err := s.repo.SavePreparedMessage(ctx, reservation.LogID, reservation.LeaseOwner, messageToSend, s.now().In(jstLocation)); err != nil {
+				if revertErr := s.repo.RevertReservation(ctx, reservation.LogID, reservation.LeaseOwner, reservation.PreviousStatus, s.now().In(jstLocation)); revertErr != nil {
+					slog.ErrorContext(
+						ctx,
+						"failed to revert reservation after prepared message save error",
+						"payment_id", cand.Payment.ID,
+						"log_id", reservation.LogID,
+						"previous_status", string(reservation.PreviousStatus),
+						"error", revertErr,
+					)
+				}
+				return NotifyBatchResponse{}, fmt.Errorf("save prepared message for payment %s: %w", cand.Payment.ID, err)
+			}
 		}
 		if strings.TrimSpace(messageToSend) == "" {
 			messageToSend = initialMsgBody
@@ -221,7 +254,7 @@ func (s *NotifyService) ExecuteDailyNotificationBatch(
 		}
 
 		recordNow := s.now().In(jstLocation)
-		if err := s.repo.UpdateDeliveryStatus(ctx, reservation.LogID, deliveryStatus, messageToSend, recordNow); err != nil {
+		if err := s.repo.UpdateDeliveryStatus(ctx, reservation.LogID, reservation.LeaseOwner, deliveryStatus, messageToSend, recordNow); err != nil {
 			slog.ErrorContext(
 				ctx,
 				"failed to persist notification delivery status (manual recovery may be required)",

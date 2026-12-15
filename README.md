@@ -109,7 +109,8 @@
 │   ├── migrations/
 │   │   ├── 000001_init_schema.{up,down}.sql
 │   │   ├── 000002_add_payment_appropriation_columns.{up,down}.sql
-│   │   └── 000003_add_payment_late_fee_carryover.{up,down}.sql
+│   │   ├── 000003_add_payment_late_fee_carryover.{up,down}.sql
+│   │   └── 000004_add_notification_log_lease_and_retry_expiry.{up,down}.sql
 │   ├── seeds/                              # リアル契約条件（全20回・200万円）冪等 Seed SQL
 │   └── go.mod
 ├── docs/
@@ -159,27 +160,29 @@ docker compose down
 
 #### 新規環境（初期構築時：全マイグレーションを順番に適用）
 ```bash
-# 000001 -> 000002 -> 000003 の順に適用
+# 000001 -> 000002 -> 000003 -> 000004 の順に適用
 for f in \
   backend/migrations/000001_init_schema.up.sql \
   backend/migrations/000002_add_payment_appropriation_columns.up.sql \
-  backend/migrations/000003_add_payment_late_fee_carryover.up.sql; do
+  backend/migrations/000003_add_payment_late_fee_carryover.up.sql \
+  backend/migrations/000004_add_notification_log_lease_and_retry_expiry.up.sql; do
   docker compose exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < "$f"
 done
 
 # テーブル・列確認
-docker compose exec postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "\d payments"'
+docker compose exec postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "\d payments" -c "\d notification_logs"'
 ```
 
-#### 既存環境（`000002` まで適用済みの場合：新版アプリ起動前に `000003` を適用）
+#### 既存環境（`000003` まで適用済みの場合：新版アプリ起動前に `000004` を適用）
 ```bash
-# 新版の起動前に late_fee_carryover_amount 列を追加
-docker compose exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < backend/migrations/000003_add_payment_late_fee_carryover.up.sql
+# 新版の起動前に retry_key_issued_at / lease_owner / lease_expires_at 列を追加
+docker compose exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < backend/migrations/000004_add_notification_log_lease_and_retry_expiry.up.sql
 ```
 
 #### ロールバック（down：適用と逆順に実行）
 ```bash
 for f in \
+  backend/migrations/000004_add_notification_log_lease_and_retry_expiry.down.sql \
   backend/migrations/000003_add_payment_late_fee_carryover.down.sql \
   backend/migrations/000002_add_payment_appropriation_columns.down.sql \
   backend/migrations/000001_init_schema.down.sql; do
@@ -187,15 +190,42 @@ for f in \
 done
 ```
 
-### 4. 日次通知バッチの手動実行・GitHub Actions Cron 設定
+### 4. ローカル API 起動・日次通知バッチ実行・本番設定手順
 
-- ローカルで動作確認する場合は、`.env` に `BATCH_SECRET` および `LINE_CHANNEL_ACCESS_TOKEN` を設定してサーバーを起動後、以下のように実行できます（`target_date` は省略可能）。
+#### 4-1. ローカル API サーバー起動と手動実行
+1. `.env` にランダム生成した `BATCH_SECRET`（例：`openssl rand -hex 32`）と `LINE_CHANNEL_ACCESS_TOKEN` を設定します（すでに固有の値を設定済みの場合はそのまま利用してください）。
+2. `config.Load` はプロセス環境変数を参照するため、起動前に `.env` を読み込んでから API サーバーを起動します：
 ```bash
+set -a
+source .env
+set +a
+cd backend && go run ./cmd/api
+```
+3. 別ターミナルで `.env` を読み込んだうえで `POST /api/v1/batch/notify` を実行します（`target_date` は省略時は当日 JST、過去日の再実行可・未来日は 400 で拒否）：
+```bash
+set -a
+source .env
+set +a
 curl -X POST http://127.0.0.1:8080/api/v1/batch/notify \
   -H "Content-Type: application/json" \
-  -H "X-Batch-Secret: change_me_batch_secret" \
-  -d '{"target_date": "2026-10-30"}'
+  -H "X-Batch-Secret: ${BATCH_SECRET}" \
+  -d '{}'
 ```
-- 本番の定期実行（`.github/workflows/daily-notify.yml`：毎日 09:00 JST / `workflow_dispatch` 手動実行対応）を有効にする場合は、GitHub リポジトリの **Settings → Secrets and variables → Actions** に以下を登録してください：
-  - `BATCH_API_URL`：デプロイ済み API のベース URL（例：`https://xxxxxxxxxx.execute-api.ap-northeast-1.amazonaws.com`）
-  - `BATCH_SECRET`：API サーバー側と同じ認証シークレット
+
+#### 4-2. 通知先 LINE ユーザー ID の登録と送信結果確認
+- Seed データ（`backend/seeds/001_seed_contract.sql`）の `contracts.line_user_id` は初期値 `NULL` です。**`line_user_id` が未登録の契約は通知対象からスキップ（`skipped_count` 加算）され、非 `SENT` の送信結果が発生しないため `daily-notify.yml` も成功終了します。**
+- 実配信を行う前に、対象契約へ LINE ユーザー ID を登録してください：
+```bash
+docker compose exec postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "UPDATE contracts SET line_user_id = '\''Uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'\'' WHERE id = '\''c1a2b3c4-0000-4000-8000-000000000001'\'';"'
+```
+- 実行後は API レスポンスの `processed_count` / `skipped_count` / `sent_notifications`（または GitHub Actions のログ）および `notification_logs` テーブルで配信結果を確認できます：
+```bash
+docker compose exec postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT payment_id, notified_date, notification_type, delivery_status, retry_count, updated_at FROM notification_logs ORDER BY created_at DESC LIMIT 20;"'
+```
+
+#### 4-3. 本番環境（AWS CDK Lambda ＆ GitHub Actions Cron）の設定
+- **GitHub Actions Secrets は Lambda の環境変数へ自動反映されません。** 以下の双方に同じ `BATCH_SECRET` 等を設定してください：
+  1. **AWS CDK デプロイ時（Lambda 側）**：`cdk deploy` の `NoEcho` パラメータ `DatabaseUrl`・`BatchSecret`・`LineChannelAccessToken` を渡してデプロイします（`BatchSecret` / `LineChannelAccessToken` を空のままデプロイした場合は安全側 fail-closed としてバッチ API は `503` を返します）。
+  2. **GitHub リポジトリ Secrets（Cron 側：Settings → Secrets and variables → Actions）**：
+     - `BATCH_API_URL`：CDK 出力 `ApiEndpoint`（デプロイ済み API のベース URL）
+     - `BATCH_SECRET`：Lambda の `BatchSecret` パラメータと同じ認証シークレット

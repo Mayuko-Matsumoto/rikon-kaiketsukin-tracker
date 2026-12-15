@@ -22,19 +22,27 @@ const (
 	NotificationTypeOverdueRemind NotificationType = "OVERDUE_REMIND"
 )
 
-// DeliveryStatus は notification_logs.delivery_status の配信状態を表す。
+// DeliveryStatus は notification_logs.delivery_status（およびレスポンス上の照合要状態）を表す。
 type DeliveryStatus string
 
 const (
-	DeliveryStatusPending DeliveryStatus = "PENDING"
-	DeliveryStatusSent    DeliveryStatus = "SENT"
-	DeliveryStatusFailed  DeliveryStatus = "FAILED"
-	DeliveryStatusUnknown DeliveryStatus = "UNKNOWN"
+	DeliveryStatusPending             DeliveryStatus = "PENDING"
+	DeliveryStatusSent                DeliveryStatus = "SENT"
+	DeliveryStatusFailed              DeliveryStatus = "FAILED"
+	DeliveryStatusUnknown             DeliveryStatus = "UNKNOWN"
+	DeliveryStatusNeedsReconciliation DeliveryStatus = "NEEDS_RECONCILIATION"
+)
+
+const (
+	// RetryKeyTTL は LINE Messaging API の X-Line-Retry-Key 有効期間（初回使用から 24 時間）。
+	RetryKeyTTL = 24 * time.Hour
+	// ReservationLeaseDuration は PENDING 予約の有効リース期間。超過した予約は終了ワーカー残留として回復対象にする。
+	ReservationLeaseDuration = 5 * time.Minute
 )
 
 var (
-	// ErrNotificationLogNotFound は更新対象の通知ログが存在しない（または想定ステータスでない）場合のエラー。
-	ErrNotificationLogNotFound = errors.New("notification log not found or not pending")
+	// ErrNotificationLogNotFound は更新対象の通知ログが存在しない（または所有権・ステータス不一致）場合のエラー。
+	ErrNotificationLogNotFound = errors.New("notification log not found or lease lost")
 )
 
 // NotificationCandidate は日次バッチで抽出された通知候補（支払＋親契約情報）。
@@ -47,14 +55,18 @@ type NotificationCandidate struct {
 }
 
 // ReservationResult は送信権の原子的予約結果を表す。
-// Reserved が false の場合は既送信・処理中・他ワーカー競合によりスキップすべきことを示す。
-// PreviousStatus は予約前の状態（新規 INSERT 時は空文字、再確保時は FAILED / UNKNOWN）を保持する。
+//   - Reserved=true: 送信権を確保済み（LeaseOwner が所有権トークン）
+//   - NeedsReconciliation=true: リトライキーの 24 時間有効期限を超過した UNKNOWN / 期限切れ PENDING のため自動再送不可（要手動照合）
+//   - 両方 false: 既送信（SENT）または稼働中ワーカー（有効な PENDING）によりスキップ
 type ReservationResult struct {
-	Reserved       bool
-	LogID          string
-	RetryKey       string
-	MessageBody    string
-	PreviousStatus DeliveryStatus
+	Reserved            bool
+	NeedsReconciliation bool
+	LogID               string
+	LeaseOwner          string
+	RetryKey            string
+	MessageBody         string
+	PreviousStatus      DeliveryStatus
+	ReuseOriginalBody   bool
 }
 
 // PaymentVerificationResult は送信直前の最新支払レコード検証・延滞更新の結果を表す。
@@ -63,9 +75,9 @@ type PaymentVerificationResult struct {
 	Payment  PaymentRecord
 }
 
-// NotificationRepository は日次通知バッチの永続化操作（候補抽出・原子的予約・延滞更新・結果記録）を担う。
+// NotificationRepository は日次通知バッチの永続化操作（候補抽出・原子的予約・本文確定・延滞更新・結果記録）を担う。
 type NotificationRepository interface {
-	FindNotificationCandidates(ctx context.Context, targetDate string) ([]NotificationCandidate, error)
+	FindNotificationCandidates(ctx context.Context, targetDate string, now time.Time) ([]NotificationCandidate, error)
 	ReserveNotification(
 		ctx context.Context,
 		paymentID string,
@@ -80,8 +92,9 @@ type NotificationRepository interface {
 		targetDate string,
 		now time.Time,
 	) (PaymentVerificationResult, error)
-	RevertReservation(ctx context.Context, logID string, previousStatus DeliveryStatus, now time.Time) error
-	UpdateDeliveryStatus(ctx context.Context, logID string, status DeliveryStatus, messageBody string, now time.Time) error
+	SavePreparedMessage(ctx context.Context, logID, leaseOwner, messageBody string, now time.Time) error
+	RevertReservation(ctx context.Context, logID, leaseOwner string, previousStatus DeliveryStatus, now time.Time) error
+	UpdateDeliveryStatus(ctx context.Context, logID, leaseOwner string, status DeliveryStatus, messageBody string, now time.Time) error
 }
 
 // PostgresNotificationRepository は pgxpool を用いた NotificationRepository 実装。
@@ -95,9 +108,11 @@ func NewPostgresNotificationRepository(pool *pgxpool.Pool) *PostgresNotification
 }
 
 // FindNotificationCandidates は docs/design.md 4.2（条件 A-1 / A-2 / B / C）に基づき通知候補を抽出する。
+// 条件 A-2 には未完了の FAILED / UNKNOWN に加え、リース期限切れの PENDING 予約も含める。
 func (r *PostgresNotificationRepository) FindNotificationCandidates(
 	ctx context.Context,
 	targetDate string,
+	now time.Time,
 ) ([]NotificationCandidate, error) {
 	const query = `
 		SELECT
@@ -135,7 +150,10 @@ func (r *PostgresNotificationRepository) FindNotificationCandidates(
 					WHERE nl.payment_id = p.id
 						AND nl.notified_date = p.payday
 						AND nl.notification_type = 'PAYDAY_REMIND'
-						AND nl.delivery_status IN ('FAILED', 'UNKNOWN')
+						AND (
+							nl.delivery_status IN ('FAILED', 'UNKNOWN')
+							OR (nl.delivery_status = 'PENDING' AND (nl.lease_expires_at IS NULL OR nl.lease_expires_at <= $2))
+						)
 				)
 			)
 			OR (p.legal_due_date = $1::date AND p.status = 'PENDING')
@@ -143,7 +161,7 @@ func (r *PostgresNotificationRepository) FindNotificationCandidates(
 		ORDER BY p.legal_due_date ASC, p.installment_number ASC
 	`
 
-	rows, err := r.pool.Query(ctx, query, targetDate)
+	rows, err := r.pool.Query(ctx, query, targetDate, now)
 	if err != nil {
 		return nil, fmt.Errorf("query notification candidates: %w", err)
 	}
@@ -187,11 +205,13 @@ func (r *PostgresNotificationRepository) FindNotificationCandidates(
 	return candidates, nil
 }
 
-// ReserveNotification は notification_logs の複合ユニーク制約と条件付き UPDATE を用いて送信権を原子的に確保する。
-//   - 新規: PENDING / 新規 UUID で INSERT
-//   - SENT / PENDING: 二重送信防止のため Reserved=false でスキップ
-//   - FAILED: 新規 UUID を発行し retry_count+1 で PENDING へ再確保
-//   - UNKNOWN: 既存の line_retry_key と message_body を維持したまま retry_count+1 で PENDING へ再確保
+// ReserveNotification は notification_logs の複合ユニーク制約・リース所有権・24 時間リトライキー有効期限を用いて送信権を原子的に確保する。
+//   - 新規: PENDING / 新規 UUID / lease_owner / lease_expires_at で INSERT
+//   - SENT またはリース有効な PENDING: 二重送信防止のためスキップ
+//   - FAILED: 新規 UUID・retry_key_issued_at=now で PENDING へ再確保
+//   - UNKNOWN またはリース期限切れの PENDING:
+//   - retry_key_issued_at から 24 時間以内 -> 元の line_retry_key と本文を維持したまま新リース所有権で再確保
+//   - 24 時間超過 -> 自動再送せず NeedsReconciliation=true として照合要を報告
 func (r *PostgresNotificationRepository) ReserveNotification(
 	ctx context.Context,
 	paymentID string,
@@ -211,6 +231,8 @@ func (r *PostgresNotificationRepository) ReserveNotification(
 	}()
 
 	newRetryKey := uuid.NewString()
+	leaseOwner := uuid.NewString()
+	leaseExpiresAt := now.Add(ReservationLeaseDuration)
 
 	const insertQuery = `
 		INSERT INTO notification_logs (
@@ -219,12 +241,15 @@ func (r *PostgresNotificationRepository) ReserveNotification(
 			notification_type,
 			delivery_status,
 			line_retry_key,
+			retry_key_issued_at,
+			lease_owner,
+			lease_expires_at,
 			retry_count,
 			message_body,
 			created_at,
 			updated_at
 		)
-		VALUES ($1, $2::date, $3, 'PENDING', $4::uuid, 0, $5, $6, $6)
+		VALUES ($1, $2::date, $3, 'PENDING', $4::uuid, $5, $6::uuid, $7, 0, $8, $5, $5)
 		ON CONFLICT (payment_id, notified_date, notification_type) DO NOTHING
 		RETURNING id::text, line_retry_key::text, message_body
 	`
@@ -237,49 +262,105 @@ func (r *PostgresNotificationRepository) ReserveNotification(
 		notifiedDate,
 		string(notificationType),
 		newRetryKey,
-		messageBody,
 		now,
+		leaseOwner,
+		leaseExpiresAt,
+		messageBody,
 	).Scan(&res.LogID, &res.RetryKey, &res.MessageBody)
 	if err == nil {
 		if err := tx.Commit(ctx); err != nil {
 			return ReservationResult{}, fmt.Errorf("commit new reservation tx: %w", err)
 		}
 		res.Reserved = true
+		res.LeaseOwner = leaseOwner
 		return res, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return ReservationResult{}, fmt.Errorf("insert notification reservation: %w", err)
 	}
 
-	// 既存ログが存在する場合は行ロックで状態を確認し、FAILED / UNKNOWN のみ条件付き UPDATE で再確保する
+	// 既存ログが存在する場合は行ロックで状態・リース期限・リトライキー発行時刻を確認する
 	const selectExistingQuery = `
-		SELECT id::text, delivery_status, line_retry_key::text, message_body
+		SELECT
+			id::text,
+			delivery_status,
+			line_retry_key::text,
+			retry_key_issued_at,
+			lease_expires_at,
+			message_body
 		FROM notification_logs
 		WHERE payment_id = $1 AND notified_date = $2::date AND notification_type = $3
 		FOR UPDATE
 	`
 	var (
-		existingID     string
-		existingStatus string
-		existingKey    string
-		existingBody   string
+		existingID         string
+		existingStatus     string
+		existingKey        string
+		retryKeyIssuedAt   time.Time
+		existingLeaseUntil *time.Time
+		existingBody       string
 	)
 	if err := tx.QueryRow(ctx, selectExistingQuery, paymentID, notifiedDate, string(notificationType)).Scan(
 		&existingID,
 		&existingStatus,
 		&existingKey,
+		&retryKeyIssuedAt,
+		&existingLeaseUntil,
 		&existingBody,
 	); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			// 競合直後に他ワーカーがキャンセル削除したケースは安全にスキップ
 			return ReservationResult{Reserved: false}, nil
 		}
 		return ReservationResult{}, fmt.Errorf("select existing notification log: %w", err)
 	}
 
 	switch DeliveryStatus(existingStatus) {
-	case DeliveryStatusSent, DeliveryStatusPending:
+	case DeliveryStatusSent:
 		return ReservationResult{Reserved: false}, nil
+
+	case DeliveryStatusPending:
+		// リース有効期限内の PENDING は他ワーカーが稼働中のためスキップする
+		if existingLeaseUntil != nil && existingLeaseUntil.After(now) {
+			return ReservationResult{Reserved: false}, nil
+		}
+		// リース期限切れ（終了ワーカー残留）は 24 時間以内の場合のみ元のキー・本文で安全に再送する
+		if now.Sub(retryKeyIssuedAt) > RetryKeyTTL {
+			return ReservationResult{
+				Reserved:            false,
+				NeedsReconciliation: true,
+				LogID:               existingID,
+			}, nil
+		}
+		const takeoverPendingQuery = `
+			UPDATE notification_logs
+			SET delivery_status = 'PENDING',
+			    retry_count = retry_count + 1,
+			    lease_owner = $2::uuid,
+			    lease_expires_at = $3,
+			    updated_at = $4
+			WHERE id = $1
+			  AND delivery_status = 'PENDING'
+			  AND (lease_expires_at IS NULL OR lease_expires_at <= $4)
+			RETURNING id::text, line_retry_key::text, message_body
+		`
+		if err := tx.QueryRow(ctx, takeoverPendingQuery, existingID, leaseOwner, leaseExpiresAt, now).Scan(
+			&res.LogID,
+			&res.RetryKey,
+			&res.MessageBody,
+		); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ReservationResult{Reserved: false}, nil
+			}
+			return ReservationResult{}, fmt.Errorf("take over expired pending reservation: %w", err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return ReservationResult{}, fmt.Errorf("commit expired pending recovery tx: %w", err)
+		}
+		res.Reserved = true
+		res.LeaseOwner = leaseOwner
+		res.PreviousStatus = DeliveryStatusUnknown
+		res.ReuseOriginalBody = true
+		return res, nil
 
 	case DeliveryStatusFailed:
 		retryKey := uuid.NewString()
@@ -288,12 +369,15 @@ func (r *PostgresNotificationRepository) ReserveNotification(
 			SET delivery_status = 'PENDING',
 			    retry_count = retry_count + 1,
 			    line_retry_key = $2::uuid,
-			    message_body = $3,
-			    updated_at = $4
+			    retry_key_issued_at = $3,
+			    lease_owner = $4::uuid,
+			    lease_expires_at = $5,
+			    message_body = $6,
+			    updated_at = $3
 			WHERE id = $1 AND delivery_status = 'FAILED'
 			RETURNING id::text, line_retry_key::text, message_body
 		`
-		if err := tx.QueryRow(ctx, updateFailedQuery, existingID, retryKey, messageBody, now).Scan(
+		if err := tx.QueryRow(ctx, updateFailedQuery, existingID, retryKey, now, leaseOwner, leaseExpiresAt, messageBody).Scan(
 			&res.LogID,
 			&res.RetryKey,
 			&res.MessageBody,
@@ -307,20 +391,31 @@ func (r *PostgresNotificationRepository) ReserveNotification(
 			return ReservationResult{}, fmt.Errorf("commit failed retry reservation tx: %w", err)
 		}
 		res.Reserved = true
+		res.LeaseOwner = leaseOwner
 		res.PreviousStatus = DeliveryStatusFailed
 		return res, nil
 
 	case DeliveryStatusUnknown:
-		// UNKNOWN は LINE 側へ前回到達済みの可能性があるため、既存の line_retry_key と本文を維持して再送する
+		// X-Line-Retry-Key の有効期限（初回発行から 24 時間）を超過した UNKNOWN は自動再送せず要照合とする
+		if now.Sub(retryKeyIssuedAt) > RetryKeyTTL {
+			return ReservationResult{
+				Reserved:            false,
+				NeedsReconciliation: true,
+				LogID:               existingID,
+			}, nil
+		}
+		// 24 時間以内は元の line_retry_key・retry_key_issued_at・message_body を維持して回復再送する
 		const updateUnknownQuery = `
 			UPDATE notification_logs
 			SET delivery_status = 'PENDING',
 			    retry_count = retry_count + 1,
-			    updated_at = $2
+			    lease_owner = $2::uuid,
+			    lease_expires_at = $3,
+			    updated_at = $4
 			WHERE id = $1 AND delivery_status = 'UNKNOWN'
 			RETURNING id::text, line_retry_key::text, message_body
 		`
-		if err := tx.QueryRow(ctx, updateUnknownQuery, existingID, now).Scan(
+		if err := tx.QueryRow(ctx, updateUnknownQuery, existingID, leaseOwner, leaseExpiresAt, now).Scan(
 			&res.LogID,
 			&res.RetryKey,
 			&res.MessageBody,
@@ -334,7 +429,9 @@ func (r *PostgresNotificationRepository) ReserveNotification(
 			return ReservationResult{}, fmt.Errorf("commit unknown recovery reservation tx: %w", err)
 		}
 		res.Reserved = true
+		res.LeaseOwner = leaseOwner
 		res.PreviousStatus = DeliveryStatusUnknown
+		res.ReuseOriginalBody = true
 		return res, nil
 
 	default:
@@ -441,12 +538,37 @@ func (r *PostgresNotificationRepository) VerifyAndMarkOverdue(
 	}, nil
 }
 
+// SavePreparedMessage は LINE API 呼び出し前に確定送信本文を notification_logs へ永続化する。
+// 送信中にワーカーが異常終了しても、期限切れ PENDING の回復時に完全に同一の本文・リトライキーで再送できるようにする。
+func (r *PostgresNotificationRepository) SavePreparedMessage(
+	ctx context.Context,
+	logID, leaseOwner, messageBody string,
+	now time.Time,
+) error {
+	const query = `
+		UPDATE notification_logs
+		SET message_body = $3,
+		    updated_at = $4
+		WHERE id = $1
+		  AND delivery_status = 'PENDING'
+		  AND lease_owner = $2::uuid
+	`
+	cmdTag, err := r.pool.Exec(ctx, query, logID, leaseOwner, messageBody, now)
+	if err != nil {
+		return fmt.Errorf("save prepared notification message: %w", err)
+	}
+	if cmdTag.RowsAffected() == 0 {
+		return ErrNotificationLogNotFound
+	}
+	return nil
+}
+
 // RevertReservation は送信前に検証エラーまたは PAID / REPORTED 遷移が判明した場合に PENDING 予約を巻き戻す。
-// 新規 INSERT 予約（previousStatus==""）のみ削除し、FAILED / UNKNOWN からの再確保だった場合は
+// 新規 INSERT 予約（previousStatus==""）のみ削除し、FAILED / UNKNOWN（および期限切れ PENDING）からの再確保だった場合は
 // line_retry_key と回復履歴を失わないよう元の delivery_status へ復元する。
 func (r *PostgresNotificationRepository) RevertReservation(
 	ctx context.Context,
-	logID string,
+	logID, leaseOwner string,
 	previousStatus DeliveryStatus,
 	now time.Time,
 ) error {
@@ -456,9 +578,11 @@ func (r *PostgresNotificationRepository) RevertReservation(
 	if previousStatus == "" {
 		const deleteQuery = `
 			DELETE FROM notification_logs
-			WHERE id = $1 AND delivery_status = 'PENDING'
+			WHERE id = $1
+			  AND delivery_status = 'PENDING'
+			  AND lease_owner = $2::uuid
 		`
-		if _, err := r.pool.Exec(cleanupCtx, deleteQuery, logID); err != nil {
+		if _, err := r.pool.Exec(cleanupCtx, deleteQuery, logID, leaseOwner); err != nil {
 			return fmt.Errorf("delete new notification reservation: %w", err)
 		}
 		return nil
@@ -466,22 +590,26 @@ func (r *PostgresNotificationRepository) RevertReservation(
 
 	const restoreQuery = `
 		UPDATE notification_logs
-		SET delivery_status = $2,
+		SET delivery_status = $3,
 		    retry_count = GREATEST(0, retry_count - 1),
-		    updated_at = $3
-		WHERE id = $1 AND delivery_status = 'PENDING'
+		    lease_owner = NULL,
+		    lease_expires_at = NULL,
+		    updated_at = $4
+		WHERE id = $1
+		  AND delivery_status = 'PENDING'
+		  AND lease_owner = $2::uuid
 	`
-	if _, err := r.pool.Exec(cleanupCtx, restoreQuery, logID, string(previousStatus), now); err != nil {
+	if _, err := r.pool.Exec(cleanupCtx, restoreQuery, logID, leaseOwner, string(previousStatus), now); err != nil {
 		return fmt.Errorf("restore previous notification status: %w", err)
 	}
 	return nil
 }
 
-// UpdateDeliveryStatus は LINE 送信結果（SENT / FAILED / UNKNOWN）と確定本文を notification_logs へ記録する。
+// UpdateDeliveryStatus は LINE 送信結果（SENT / FAILED / UNKNOWN）と確定本文を notification_logs へ記録しリースを解放する。
 // 外部 API のタイムアウト直後でも確実に結果を永続化できるよう、親コンテキストのキャンセルから独立した短いタイムアウトを使用する。
 func (r *PostgresNotificationRepository) UpdateDeliveryStatus(
 	ctx context.Context,
-	logID string,
+	logID, leaseOwner string,
 	status DeliveryStatus,
 	messageBody string,
 	now time.Time,
@@ -491,12 +619,16 @@ func (r *PostgresNotificationRepository) UpdateDeliveryStatus(
 
 	const updateQuery = `
 		UPDATE notification_logs
-		SET delivery_status = $2,
-		    message_body = COALESCE(NULLIF($3, ''), message_body),
-		    updated_at = $4
-		WHERE id = $1 AND delivery_status = 'PENDING'
+		SET delivery_status = $3,
+		    message_body = COALESCE(NULLIF($4, ''), message_body),
+		    lease_owner = NULL,
+		    lease_expires_at = NULL,
+		    updated_at = $5
+		WHERE id = $1
+		  AND delivery_status = 'PENDING'
+		  AND lease_owner = $2::uuid
 	`
-	cmdTag, err := r.pool.Exec(updateCtx, updateQuery, logID, string(status), messageBody, now)
+	cmdTag, err := r.pool.Exec(updateCtx, updateQuery, logID, leaseOwner, string(status), messageBody, now)
 	if err != nil {
 		return fmt.Errorf("update notification delivery status: %w", err)
 	}

@@ -17,7 +17,7 @@ import (
 
 const (
 	batchSecretHeader     = "X-Batch-Secret"
-	batchExecutionTimeout = 25 * time.Second
+	batchExecutionTimeout = 24 * time.Second
 	maxBatchBodyBytes     = 64 << 10 // 64 KiB
 )
 

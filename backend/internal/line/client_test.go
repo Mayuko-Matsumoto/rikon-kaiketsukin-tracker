@@ -111,10 +111,42 @@ func TestHTTPClient_PushTextMessage(t *testing.T) {
 		}
 	})
 
-	t.Run("4xx / 5xx は FAILED を返し、エラーにアクセストークンを含めない", func(t *testing.T) {
+	t.Run("明示的な拒否(4xx)とリダイレクト(3xx)はFAILEDを返し、リダイレクトを追跡せずトークンも露出しない", func(t *testing.T) {
 		t.Parallel()
 
-		for _, code := range []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusInternalServerError} {
+		for _, code := range []int{http.StatusFound, http.StatusTemporaryRedirect, http.StatusBadRequest, http.StatusUnauthorized, http.StatusTooManyRequests} {
+			statusCode := code
+			callCount := 0
+			httpClient := newTestHTTPClient(func(_ *http.Request) (*http.Response, error) {
+				callCount++
+				resp := makeResponse(statusCode, `{"message":"rejected"}`)
+				if statusCode >= 300 && statusCode < 400 {
+					resp.Header.Set("Location", "https://evil.example/steal")
+				}
+				return resp, nil
+			})
+			client := line.NewHTTPClient(baseURL, token, httpClient)
+
+			outcome, err := client.PushTextMessage(context.Background(), userID, msgBody, retryKey)
+			if err == nil {
+				t.Fatalf("HTTP %d: expected error, got nil", statusCode)
+			}
+			if outcome != line.DeliveryOutcomeFailed {
+				t.Errorf("HTTP %d: outcome = %s, want FAILED", statusCode, outcome)
+			}
+			if callCount != 1 {
+				t.Errorf("HTTP %d: transport called %d times, want 1 (must not follow redirects)", statusCode, callCount)
+			}
+			if strings.Contains(err.Error(), token) {
+				t.Errorf("HTTP %d: error leaked token: %v", statusCode, err)
+			}
+		}
+	})
+
+	t.Run("HTTP 5xx は受理可否不明のため UNKNOWN を返しトークンを含めない", func(t *testing.T) {
+		t.Parallel()
+
+		for _, code := range []int{http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable} {
 			statusCode := code
 			httpClient := newTestHTTPClient(func(_ *http.Request) (*http.Response, error) {
 				return makeResponse(statusCode, `{"message":"internal error"}`), nil
@@ -125,8 +157,8 @@ func TestHTTPClient_PushTextMessage(t *testing.T) {
 			if err == nil {
 				t.Fatalf("HTTP %d: expected error, got nil", statusCode)
 			}
-			if outcome != line.DeliveryOutcomeFailed {
-				t.Errorf("HTTP %d: outcome = %s, want FAILED", statusCode, outcome)
+			if outcome != line.DeliveryOutcomeUnknown {
+				t.Errorf("HTTP %d: outcome = %s, want UNKNOWN", statusCode, outcome)
 			}
 			if strings.Contains(err.Error(), token) {
 				t.Errorf("HTTP %d: error leaked token: %v", statusCode, err)

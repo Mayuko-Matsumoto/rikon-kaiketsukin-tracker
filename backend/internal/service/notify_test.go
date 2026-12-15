@@ -23,11 +23,14 @@ type memLogKey struct {
 }
 
 type memLogRecord struct {
-	id          string
-	status      repository.DeliveryStatus
-	retryKey    string
-	retryCount  int
-	messageBody string
+	id               string
+	status           repository.DeliveryStatus
+	retryKey         string
+	retryKeyIssuedAt time.Time
+	leaseOwner       string
+	leaseExpiresAt   *time.Time
+	retryCount       int
+	messageBody      string
 }
 
 type memNotifyRepo struct {
@@ -51,7 +54,7 @@ func newMemNotifyRepo(cands []repository.NotificationCandidate) *memNotifyRepo {
 	}
 }
 
-func (m *memNotifyRepo) FindNotificationCandidates(_ context.Context, targetDate string) ([]repository.NotificationCandidate, error) {
+func (m *memNotifyRepo) FindNotificationCandidates(_ context.Context, targetDate string, now time.Time) ([]repository.NotificationCandidate, error) {
 	jst := time.FixedZone("Asia/Tokyo", 9*60*60)
 	targetDay, err := time.ParseInLocation("2006-01-02", targetDate, jst)
 	if err != nil {
@@ -71,8 +74,11 @@ func (m *memNotifyRepo) FindNotificationCandidates(_ context.Context, targetDate
 				paymentID:        p.ID,
 				notifiedDate:     payday.Format("2006-01-02"),
 				notificationType: repository.NotificationTypePaydayRemind,
-			}]; ok && (l.status == repository.DeliveryStatusFailed || l.status == repository.DeliveryStatusUnknown) {
-				condA2 = true
+			}]; ok {
+				expiredPending := l.status == repository.DeliveryStatusPending && (l.leaseExpiresAt == nil || !l.leaseExpiresAt.After(now))
+				if l.status == repository.DeliveryStatusFailed || l.status == repository.DeliveryStatusUnknown || expiredPending {
+					condA2 = true
+				}
 			}
 		}
 		condB := due.Equal(targetDay) && p.Status == domain.PaymentStatusPending
@@ -93,38 +99,79 @@ func (m *memNotifyRepo) ReserveNotification(
 	notifiedDate string,
 	notificationType repository.NotificationType,
 	messageBody string,
-	_ time.Time,
+	now time.Time,
 ) (repository.ReservationResult, error) {
 	key := memLogKey{
 		paymentID:        paymentID,
 		notifiedDate:     notifiedDate,
 		notificationType: notificationType,
 	}
+	owner := uuid.NewString()
+	leaseUntil := now.Add(repository.ReservationLeaseDuration)
+
 	if existing, ok := m.logs[key]; ok {
 		switch existing.status {
-		case repository.DeliveryStatusSent, repository.DeliveryStatusPending:
+		case repository.DeliveryStatusSent:
 			return repository.ReservationResult{Reserved: false}, nil
+		case repository.DeliveryStatusPending:
+			if existing.leaseExpiresAt != nil && existing.leaseExpiresAt.After(now) {
+				return repository.ReservationResult{Reserved: false}, nil
+			}
+			if now.Sub(existing.retryKeyIssuedAt) > repository.RetryKeyTTL {
+				return repository.ReservationResult{
+					Reserved:            false,
+					NeedsReconciliation: true,
+					LogID:               existing.id,
+				}, nil
+			}
+			existing.retryCount++
+			existing.leaseOwner = owner
+			existing.leaseExpiresAt = &leaseUntil
+			return repository.ReservationResult{
+				Reserved:          true,
+				LogID:             existing.id,
+				LeaseOwner:        owner,
+				RetryKey:          existing.retryKey,
+				MessageBody:       existing.messageBody,
+				PreviousStatus:    repository.DeliveryStatusUnknown,
+				ReuseOriginalBody: true,
+			}, nil
 		case repository.DeliveryStatusFailed:
 			existing.status = repository.DeliveryStatusPending
 			existing.retryCount++
 			existing.retryKey = uuid.NewString()
+			existing.retryKeyIssuedAt = now
+			existing.leaseOwner = owner
+			existing.leaseExpiresAt = &leaseUntil
 			existing.messageBody = messageBody
 			return repository.ReservationResult{
 				Reserved:       true,
 				LogID:          existing.id,
+				LeaseOwner:     owner,
 				RetryKey:       existing.retryKey,
 				MessageBody:    existing.messageBody,
 				PreviousStatus: repository.DeliveryStatusFailed,
 			}, nil
 		case repository.DeliveryStatusUnknown:
+			if now.Sub(existing.retryKeyIssuedAt) > repository.RetryKeyTTL {
+				return repository.ReservationResult{
+					Reserved:            false,
+					NeedsReconciliation: true,
+					LogID:               existing.id,
+				}, nil
+			}
 			existing.status = repository.DeliveryStatusPending
 			existing.retryCount++
+			existing.leaseOwner = owner
+			existing.leaseExpiresAt = &leaseUntil
 			return repository.ReservationResult{
-				Reserved:       true,
-				LogID:          existing.id,
-				RetryKey:       existing.retryKey,
-				MessageBody:    existing.messageBody,
-				PreviousStatus: repository.DeliveryStatusUnknown,
+				Reserved:          true,
+				LogID:             existing.id,
+				LeaseOwner:        owner,
+				RetryKey:          existing.retryKey,
+				MessageBody:       existing.messageBody,
+				PreviousStatus:    repository.DeliveryStatusUnknown,
+				ReuseOriginalBody: true,
 			}, nil
 		default:
 			return repository.ReservationResult{Reserved: false}, nil
@@ -132,17 +179,21 @@ func (m *memNotifyRepo) ReserveNotification(
 	}
 
 	rec := &memLogRecord{
-		id:          uuid.NewString(),
-		status:      repository.DeliveryStatusPending,
-		retryKey:    uuid.NewString(),
-		retryCount:  0,
-		messageBody: messageBody,
+		id:               uuid.NewString(),
+		status:           repository.DeliveryStatusPending,
+		retryKey:         uuid.NewString(),
+		retryKeyIssuedAt: now,
+		leaseOwner:       owner,
+		leaseExpiresAt:   &leaseUntil,
+		retryCount:       0,
+		messageBody:      messageBody,
 	}
 	m.logs[key] = rec
 	m.logsByID[rec.id] = key
 	return repository.ReservationResult{
 		Reserved:    true,
 		LogID:       rec.id,
+		LeaseOwner:  owner,
 		RetryKey:    rec.retryKey,
 		MessageBody: rec.messageBody,
 	}, nil
@@ -175,13 +226,26 @@ func (m *memNotifyRepo) VerifyAndMarkOverdue(
 	return repository.PaymentVerificationResult{Eligible: true, Payment: p}, nil
 }
 
-func (m *memNotifyRepo) RevertReservation(_ context.Context, logID string, previousStatus repository.DeliveryStatus, _ time.Time) error {
+func (m *memNotifyRepo) SavePreparedMessage(_ context.Context, logID, leaseOwner, messageBody string, _ time.Time) error {
+	key, ok := m.logsByID[logID]
+	if !ok {
+		return repository.ErrNotificationLogNotFound
+	}
+	rec := m.logs[key]
+	if rec.status != repository.DeliveryStatusPending || rec.leaseOwner != leaseOwner {
+		return repository.ErrNotificationLogNotFound
+	}
+	rec.messageBody = messageBody
+	return nil
+}
+
+func (m *memNotifyRepo) RevertReservation(_ context.Context, logID, leaseOwner string, previousStatus repository.DeliveryStatus, _ time.Time) error {
 	key, ok := m.logsByID[logID]
 	if !ok {
 		return nil
 	}
 	rec, exists := m.logs[key]
-	if !exists || rec.status != repository.DeliveryStatusPending {
+	if !exists || rec.status != repository.DeliveryStatusPending || rec.leaseOwner != leaseOwner {
 		return nil
 	}
 	if previousStatus == "" {
@@ -190,22 +254,26 @@ func (m *memNotifyRepo) RevertReservation(_ context.Context, logID string, previ
 		return nil
 	}
 	rec.status = previousStatus
+	rec.leaseOwner = ""
+	rec.leaseExpiresAt = nil
 	if rec.retryCount > 0 {
 		rec.retryCount--
 	}
 	return nil
 }
 
-func (m *memNotifyRepo) UpdateDeliveryStatus(_ context.Context, logID string, status repository.DeliveryStatus, messageBody string, _ time.Time) error {
+func (m *memNotifyRepo) UpdateDeliveryStatus(_ context.Context, logID, leaseOwner string, status repository.DeliveryStatus, messageBody string, _ time.Time) error {
 	key, ok := m.logsByID[logID]
 	if !ok {
 		return repository.ErrNotificationLogNotFound
 	}
 	rec := m.logs[key]
-	if rec.status != repository.DeliveryStatusPending {
+	if rec.status != repository.DeliveryStatusPending || rec.leaseOwner != leaseOwner {
 		return repository.ErrNotificationLogNotFound
 	}
 	rec.status = status
+	rec.leaseOwner = ""
+	rec.leaseExpiresAt = nil
 	if messageBody != "" {
 		rec.messageBody = messageBody
 	}
@@ -333,7 +401,7 @@ func TestNotifyService_ExecuteDailyNotificationBatch(t *testing.T) {
 		}
 	})
 
-	t.Run("FAILEDからは新規line_retry_keyで再試行してSENTへ遷移する", func(t *testing.T) {
+	t.Run("FAILED(4xx明示的拒否)からは新規line_retry_keyで再試行してSENTへ遷移する", func(t *testing.T) {
 		t.Parallel()
 
 		cand := makeCandidate(
@@ -345,7 +413,7 @@ func TestNotifyService_ExecuteDailyNotificationBatch(t *testing.T) {
 		repo := newMemNotifyRepo([]repository.NotificationCandidate{cand})
 		lineStub := &stubLineClient{
 			outcomes: []line.DeliveryOutcome{line.DeliveryOutcomeFailed, line.DeliveryOutcomeSent},
-			errs:     []error{fmt.Errorf("line push API returned HTTP 500"), nil},
+			errs:     []error{fmt.Errorf("line push API returned HTTP 400"), nil},
 		}
 		svc := service.NewNotifyService(repo, lineStub, func() time.Time {
 			return time.Date(2026, time.November, 30, 9, 0, 0, 0, jst)
@@ -374,12 +442,12 @@ func TestNotifyService_ExecuteDailyNotificationBatch(t *testing.T) {
 		}
 	})
 
-	t.Run("UNKNOWNからは同一line_retry_keyを維持して回復しSENTへ遷移する", func(t *testing.T) {
+	t.Run("UNKNOWN(24時間以内)からは一部入金後でも同一line_retry_keyと初回本文を維持して回復する", func(t *testing.T) {
 		t.Parallel()
 
-		// 5/29(金)給料日・5/31(日)法的期限 → 5/29にUNKNOWN→5/30(土)の期間内回復で同一キー維持を検証
+		const pid = "d1a2b3c4-0000-4000-8000-000000000003"
 		cand := makeCandidate(
-			"d1a2b3c4-0000-4000-8000-000000000003",
+			pid,
 			time.Date(2026, time.May, 29, 0, 0, 0, 0, time.UTC),
 			time.Date(2026, time.May, 31, 0, 0, 0, 0, time.UTC),
 			domain.PaymentStatusPending,
@@ -401,7 +469,15 @@ func TestNotifyService_ExecuteDailyNotificationBatch(t *testing.T) {
 			t.Fatalf("1st run item = %+v", res1.SentNotifications[0])
 		}
 
-		// 翌日 5/30（payday < 5/30 < legal_due_date 5/31）の日次実行で PAYDAY_REMIND が同一キーで回復
+		// 初回 UNKNOWN 後に一部入金（50,000円）が承認されても、24 時間以内の回復では初回本文・同一キーを維持する
+		approvedAt := time.Date(2026, time.May, 29, 15, 0, 0, 0, jst)
+		p := repo.payments[pid]
+		p.PaidAmount = 50000
+		p.PrincipalPaidAmount = 50000
+		p.ApprovedAt = &approvedAt
+		repo.payments[pid] = p
+
+		// 翌日 5/30 09:00（ちょうど 24 時間以内）に回復実行
 		current = time.Date(2026, time.May, 30, 9, 0, 0, 0, jst)
 		res2, err := svc.ExecuteDailyNotificationBatch(context.Background(), service.NotifyBatchInput{})
 		if err != nil {
@@ -418,6 +494,104 @@ func TestNotifyService_ExecuteDailyNotificationBatch(t *testing.T) {
 		if lineStub.calls[0].retryKey != lineStub.calls[1].retryKey {
 			t.Errorf("UNKNOWN recovery must reuse identical retryKey: 1st=%q 2nd=%q", lineStub.calls[0].retryKey, lineStub.calls[1].retryKey)
 		}
+		if lineStub.calls[0].message != lineStub.calls[1].message {
+			t.Errorf("UNKNOWN recovery must preserve original message:\n1st=%q\n2nd=%q", lineStub.calls[0].message, lineStub.calls[1].message)
+		}
+	})
+
+	t.Run("24時間を超過したUNKNOWNは自動再送せずNEEDS_RECONCILIATIONとして報告する", func(t *testing.T) {
+		t.Parallel()
+
+		const pid = "d1a2b3c4-0000-4000-8000-000000000003"
+		cand := makeCandidate(
+			pid,
+			time.Date(2026, time.May, 29, 0, 0, 0, 0, time.UTC),
+			time.Date(2026, time.May, 31, 0, 0, 0, 0, time.UTC),
+			domain.PaymentStatusPending,
+		)
+		repo := newMemNotifyRepo([]repository.NotificationCandidate{cand})
+		lineStub := &stubLineClient{
+			outcomes: []line.DeliveryOutcome{line.DeliveryOutcomeUnknown},
+			errs:     []error{errors.New("line push API returned HTTP 500")},
+		}
+		current := time.Date(2026, time.May, 29, 9, 0, 0, 0, jst)
+		svc := service.NewNotifyService(repo, lineStub, func() time.Time { return current })
+
+		if _, err := svc.ExecuteDailyNotificationBatch(context.Background(), service.NotifyBatchInput{}); err != nil {
+			t.Fatalf("1st run error: %v", err)
+		}
+
+		// 24時間1分経過（5/30 09:01）→ X-Line-Retry-Key の有効期限切れのため自動再送せず照合要として報告
+		current = time.Date(2026, time.May, 30, 9, 1, 0, 0, jst)
+		res2, err := svc.ExecuteDailyNotificationBatch(context.Background(), service.NotifyBatchInput{})
+		if err != nil {
+			t.Fatalf("2nd run error: %v", err)
+		}
+		if res2.ProcessedCount != 1 || res2.SentNotifications[0].DeliveryStatus != repository.DeliveryStatusNeedsReconciliation {
+			t.Fatalf("2nd run = %+v, want NEEDS_RECONCILIATION", res2)
+		}
+		if len(lineStub.calls) != 1 {
+			t.Errorf("expired UNKNOWN must not call LINE again, got %d calls", len(lineStub.calls))
+		}
+	})
+
+	t.Run("稼働中PENDINGはスキップし、リース期限切れPENDINGは24時間以内なら元のキー・本文で回復する", func(t *testing.T) {
+		t.Parallel()
+
+		const pid = "d1a2b3c4-0000-4000-8000-000000000009"
+		cand := makeCandidate(
+			pid,
+			time.Date(2026, time.November, 30, 0, 0, 0, 0, time.UTC),
+			time.Date(2026, time.November, 30, 0, 0, 0, 0, time.UTC),
+			domain.PaymentStatusPending,
+		)
+		repo := newMemNotifyRepo([]repository.NotificationCandidate{cand})
+		issuedAt := time.Date(2026, time.November, 30, 9, 0, 0, 0, jst)
+		leaseUntil := issuedAt.Add(repository.ReservationLeaseDuration)
+		const savedKey = "11111111-1111-4111-8111-111111111111"
+		const savedBody = "保存済みの初回送信本文"
+
+		key := memLogKey{
+			paymentID:        pid,
+			notifiedDate:     "2026-11-30",
+			notificationType: repository.NotificationTypeDueToday,
+		}
+		repo.logs[key] = &memLogRecord{
+			id:               "log-pending-1",
+			status:           repository.DeliveryStatusPending,
+			retryKey:         savedKey,
+			retryKeyIssuedAt: issuedAt,
+			leaseOwner:       "dead-worker-owner",
+			leaseExpiresAt:   &leaseUntil,
+			messageBody:      savedBody,
+		}
+		repo.logsByID["log-pending-1"] = key
+
+		lineStub := &stubLineClient{}
+		current := issuedAt.Add(2 * time.Minute) // リース有効中
+		svc := service.NewNotifyService(repo, lineStub, func() time.Time { return current })
+
+		// 稼働中ワーカーの PENDING はスキップ
+		resActive, err := svc.ExecuteDailyNotificationBatch(context.Background(), service.NotifyBatchInput{})
+		if err != nil {
+			t.Fatalf("active pending run error: %v", err)
+		}
+		if resActive.ProcessedCount != 0 || resActive.SkippedCount != 1 || len(lineStub.calls) != 0 {
+			t.Fatalf("active pending must be skipped, got res=%+v calls=%d", resActive, len(lineStub.calls))
+		}
+
+		// リース期限切れ（6分後）→ 終了ワーカー残留として元のキー・保存済み本文で安全に再送
+		current = issuedAt.Add(6 * time.Minute)
+		resRecover, err := svc.ExecuteDailyNotificationBatch(context.Background(), service.NotifyBatchInput{})
+		if err != nil {
+			t.Fatalf("expired pending recover error: %v", err)
+		}
+		if resRecover.ProcessedCount != 1 || resRecover.SentNotifications[0].DeliveryStatus != repository.DeliveryStatusSent {
+			t.Fatalf("expired pending recover = %+v", resRecover)
+		}
+		if len(lineStub.calls) != 1 || lineStub.calls[0].retryKey != savedKey || lineStub.calls[0].message != savedBody {
+			t.Errorf("expired pending recovery mismatch: got %+v", lineStub.calls)
+		}
 	})
 
 	t.Run("未完了PAYDAY_REMINDは法的期限当日(5/31)には回復を打ち切りDUE_TODAYを優先する", func(t *testing.T) {
@@ -432,7 +606,7 @@ func TestNotifyService_ExecuteDailyNotificationBatch(t *testing.T) {
 		repo := newMemNotifyRepo([]repository.NotificationCandidate{cand})
 		lineStub := &stubLineClient{
 			outcomes: []line.DeliveryOutcome{line.DeliveryOutcomeFailed, line.DeliveryOutcomeSent},
-			errs:     []error{errors.New("500"), nil},
+			errs:     []error{errors.New("400"), nil},
 		}
 		current := time.Date(2026, time.May, 29, 9, 0, 0, 0, jst)
 		svc := service.NewNotifyService(repo, lineStub, func() time.Time { return current })
@@ -463,7 +637,6 @@ func TestNotifyService_ExecuteDailyNotificationBatch(t *testing.T) {
 			domain.PaymentStatusPending,
 		)
 		repo := newMemNotifyRepo([]repository.NotificationCandidate{cand})
-		// 候補抽出・予約の直後、FOR UPDATE 再検証の瞬間に債権者承認で PAID になった競合を再現
 		repo.onBeforeVerify = func(paymentID string) {
 			p := repo.payments[paymentID]
 			p.Status = domain.PaymentStatusPaid
@@ -517,11 +690,12 @@ func TestNotifyService_ExecuteDailyNotificationBatch(t *testing.T) {
 		}
 	})
 
-	t.Run("target_dateの任意指定・不正日付エラー・line_user_id未設定スキップ", func(t *testing.T) {
+	t.Run("target_dateの未来日拒否・不正日付エラー・過去日再実行・line_user_id未設定スキップ", func(t *testing.T) {
 		t.Parallel()
 
+		const pid = "d1a2b3c4-0000-4000-8000-000000000009"
 		candNoLine := makeCandidate(
-			"d1a2b3c4-0000-4000-8000-000000000009",
+			pid,
 			time.Date(2026, time.November, 30, 0, 0, 0, 0, time.UTC),
 			time.Date(2026, time.November, 30, 0, 0, 0, 0, time.UTC),
 			domain.PaymentStatusPending,
@@ -530,24 +704,30 @@ func TestNotifyService_ExecuteDailyNotificationBatch(t *testing.T) {
 
 		repo := newMemNotifyRepo([]repository.NotificationCandidate{candNoLine})
 		lineStub := &stubLineClient{}
+		// サーバー現在日を 2026-12-01 JST に設定
 		svc := service.NewNotifyService(repo, lineStub, func() time.Time {
-			return time.Date(2026, time.January, 1, 9, 0, 0, 0, jst)
+			return time.Date(2026, time.December, 1, 9, 0, 0, 0, jst)
 		})
 
-		badDate := "2026/11/30"
-		if _, err := svc.ExecuteDailyNotificationBatch(context.Background(), service.NotifyBatchInput{TargetDate: &badDate}); !errors.Is(err, service.ErrInvalidInput) {
-			t.Fatalf("bad target_date err = %v, want ErrInvalidInput", err)
+		// 未来日（明日 2026-12-02）は DB 更新も LINE 送信もせず拒否
+		futureDate := "2026-12-02"
+		if _, err := svc.ExecuteDailyNotificationBatch(context.Background(), service.NotifyBatchInput{TargetDate: &futureDate}); !errors.Is(err, service.ErrInvalidInput) {
+			t.Fatalf("future target_date err = %v, want ErrInvalidInput", err)
+		}
+		if repo.payments[pid].Status != domain.PaymentStatusPending || len(lineStub.calls) != 0 {
+			t.Errorf("future target_date must not mutate DB or call LINE")
 		}
 
-		for _, invalid := range []string{"0000-01-01", "   ", "2026-11-30\x00"} {
+		for _, invalid := range []string{"2026/11/30", "0000-01-01", "   ", "2026-11-30\x00"} {
 			v := invalid
 			if _, err := svc.ExecuteDailyNotificationBatch(context.Background(), service.NotifyBatchInput{TargetDate: &v}); !errors.Is(err, service.ErrInvalidInput) {
 				t.Fatalf("invalid target_date %q err = %v, want ErrInvalidInput", invalid, err)
 			}
 		}
 
-		validDate := "2026-11-30"
-		res, err := svc.ExecuteDailyNotificationBatch(context.Background(), service.NotifyBatchInput{TargetDate: &validDate})
+		// 過去日（2026-11-30）の再実行は許可される
+		pastDate := "2026-11-30"
+		res, err := svc.ExecuteDailyNotificationBatch(context.Background(), service.NotifyBatchInput{TargetDate: &pastDate})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -574,13 +754,12 @@ func TestNotifyService_ExecuteDailyNotificationBatch(t *testing.T) {
 		current := time.Date(2026, time.May, 29, 9, 0, 0, 0, jst)
 		svc := service.NewNotifyService(repo, lineStub, func() time.Time { return current })
 
-		// 1回目(5/29): タイムアウトで UNKNOWN（retryKey=K1）
 		if _, err := svc.ExecuteDailyNotificationBatch(context.Background(), service.NotifyBatchInput{}); err != nil {
 			t.Fatalf("day1 error: %v", err)
 		}
 		originalKey := lineStub.calls[0].retryKey
 
-		// 2回目(5/30): 再確保直前に REPORTED になり VerifyAndMarkOverdue でスキップ→UNKNOWN へ復元（削除されない）
+		// 翌日 5/30 09:00（24時間以内）に再確保直前 REPORTED → スキップ＆UNKNOWN 復元
 		current = time.Date(2026, time.May, 30, 9, 0, 0, 0, jst)
 		repo.onBeforeVerify = func(paymentID string) {
 			p := repo.payments[paymentID]
@@ -598,7 +777,7 @@ func TestNotifyService_ExecuteDailyNotificationBatch(t *testing.T) {
 			t.Fatalf("UNKNOWN log must be preserved, got %d logs", len(repo.logs))
 		}
 
-		// 差し戻し（PENDING 復帰）後に再度バッチ実行しても K1 がそのまま維持される
+		// 差し戻し（PENDING 復帰）後に再実行しても K1 がそのまま維持される
 		repo.onBeforeVerify = nil
 		p := repo.payments[pid]
 		p.Status = domain.PaymentStatusPending
@@ -616,7 +795,7 @@ func TestNotifyService_ExecuteDailyNotificationBatch(t *testing.T) {
 		}
 	})
 
-	t.Run("一部入金承認と競合してもFOR UPDATE検証後の最新残額でLINE通知が送信される", func(t *testing.T) {
+	t.Run("一部入金承認と競合してもFOR UPDATE検証後の最新残額でLINE通知が送信され事前保存される", func(t *testing.T) {
 		t.Parallel()
 
 		const pid = "d1a2b3c4-0000-4000-8000-000000000009"

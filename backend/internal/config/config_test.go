@@ -107,6 +107,43 @@ func TestLoadFromLookup(t *testing.T) {
 			},
 			wantErr: config.ErrInvalidLineAPIBaseURL,
 		},
+		{
+			name: "異常系: LINE_API_BASE_URLに空のクエリ(?)",
+			env: map[string]string{
+				"DATABASE_URL":      "postgres://user:pass@127.0.0.1:5432/db",
+				"LINE_API_BASE_URL": "https://api.line.me?",
+			},
+			wantErr: config.ErrInvalidLineAPIBaseURL,
+		},
+		{
+			name: "異常系: LINE_API_BASE_URLに空のフラグメント(#)",
+			env: map[string]string{
+				"DATABASE_URL":      "postgres://user:pass@127.0.0.1:5432/db",
+				"LINE_API_BASE_URL": "https://api.line.me#",
+			},
+			wantErr: config.ErrInvalidLineAPIBaseURL,
+		},
+		{
+			name: "異常系: LINE_API_BASE_URLのホスト名が空(ポートのみ)",
+			env: map[string]string{
+				"DATABASE_URL":      "postgres://user:pass@127.0.0.1:5432/db",
+				"LINE_API_BASE_URL": "https://:8443",
+			},
+			wantErr: config.ErrInvalidLineAPIBaseURL,
+		},
+		{
+			name: "正常系: パス付きLINE_API_BASE_URLは許可される",
+			env: map[string]string{
+				"DATABASE_URL":      "postgres://user:pass@127.0.0.1:5432/db",
+				"LINE_API_BASE_URL": "https://proxy.example.com/line/",
+			},
+			want: config.Config{
+				DatabaseURL:    "postgres://user:pass@127.0.0.1:5432/db",
+				Port:           "8080",
+				DBMaxConns:     5,
+				LineAPIBaseURL: "https://proxy.example.com/line",
+			},
+		},
 	}
 
 	for _, tt := range tests {

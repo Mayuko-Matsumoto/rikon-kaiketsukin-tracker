@@ -32,21 +32,33 @@ describe("RikonTrackerStack", () => {
       Architectures: ["arm64"],
       Handler: "bootstrap",
       MemorySize: 256,
-      Timeout: 15,
+      Timeout: 30,
       Environment: {
         Variables: {
           GIN_MODE: "release",
           DB_MAX_CONNS: "2",
           DATABASE_URL: { Ref: "DatabaseUrl" },
+          BATCH_SECRET: { Ref: "BatchSecret" },
+          LINE_CHANNEL_ACCESS_TOKEN: { Ref: "LineChannelAccessToken" },
         },
       },
     });
   });
 
-  it("DATABASE_URL パラメータに NoEcho が設定され平文ハードコードされていない", () => {
+  it("DATABASE_URL / BATCH_SECRET / LINE_CHANNEL_ACCESS_TOKEN パラメータに NoEcho が設定され平文ハードコードされていない", () => {
     template.hasParameter("DatabaseUrl", {
       Type: "String",
       NoEcho: true,
+    });
+    template.hasParameter("BatchSecret", {
+      Type: "String",
+      NoEcho: true,
+      Default: "",
+    });
+    template.hasParameter("LineChannelAccessToken", {
+      Type: "String",
+      NoEcho: true,
+      Default: "",
     });
   });
 

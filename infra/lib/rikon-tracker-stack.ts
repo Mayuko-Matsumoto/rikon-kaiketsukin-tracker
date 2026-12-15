@@ -25,7 +25,7 @@ export class RikonTrackerStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props: RikonTrackerStackProps = {}) {
     super(scope, id, props);
 
-    // 機密情報（DATABASE_URL）をテンプレートにハードコードしないよう NoEcho パラメータで受け取る
+    // 機密情報（DATABASE_URL / BATCH_SECRET / LINE_CHANNEL_ACCESS_TOKEN）をテンプレートにハードコードしないよう NoEcho パラメータで受け取る
     const databaseUrlParam = new cdk.CfnParameter(this, "DatabaseUrl", {
       type: "String",
       noEcho: true,
@@ -33,6 +33,26 @@ export class RikonTrackerStack extends cdk.Stack {
       description:
         "PostgreSQL connection string (recommended to point to a connection pooler such as Supabase Pooler or RDS Proxy)",
     });
+
+    const batchSecretParam = new cdk.CfnParameter(this, "BatchSecret", {
+      type: "String",
+      noEcho: true,
+      default: "",
+      description:
+        "Shared secret for POST /api/v1/batch/notify X-Batch-Secret authentication (leave empty to keep batch endpoint fail-closed with 503)",
+    });
+
+    const lineChannelAccessTokenParam = new cdk.CfnParameter(
+      this,
+      "LineChannelAccessToken",
+      {
+        type: "String",
+        noEcho: true,
+        default: "",
+        description:
+          "LINE Messaging API Channel Access Token (leave empty to keep batch endpoint fail-closed with 503)",
+      },
+    );
 
     const apiLogGroup = new logs.LogGroup(this, "ApiFunctionLogGroup", {
       retention: logs.RetentionDays.TWO_WEEKS,
@@ -49,11 +69,14 @@ export class RikonTrackerStack extends cdk.Stack {
       handler: "bootstrap",
       code: props.lambdaCode ?? lambda.Code.fromAsset(defaultCodePath),
       memorySize: 256,
-      timeout: cdk.Duration.seconds(15),
+      // バッチ処理期限（24秒）＋結果保存（最大3秒）を上回り、かつ API Gateway HTTP API (v2) 上限（30秒）内に収める
+      timeout: cdk.Duration.seconds(30),
       logGroup: apiLogGroup,
       environment: {
         GIN_MODE: "release",
         DATABASE_URL: databaseUrlParam.valueAsString,
+        BATCH_SECRET: batchSecretParam.valueAsString,
+        LINE_CHANNEL_ACCESS_TOKEN: lineChannelAccessTokenParam.valueAsString,
         // Lambda 並列起動時の RDB コネクション枯渇を防ぐため上限を 2 に絞る
         DB_MAX_CONNS: "2",
       },

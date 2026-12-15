@@ -83,10 +83,12 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 		parsed, err := url.Parse(trimmed)
 		if err != nil ||
 			(parsed.Scheme != "http" && parsed.Scheme != "https") ||
-			parsed.Host == "" ||
+			parsed.Hostname() == "" ||
 			parsed.User != nil ||
+			parsed.ForceQuery ||
 			parsed.RawQuery != "" ||
-			parsed.Fragment != "" {
+			parsed.Fragment != "" ||
+			strings.Contains(trimmed, "#") {
 			return Config{}, ErrInvalidLineAPIBaseURL
 		}
 		lineAPIBaseURL = trimmed

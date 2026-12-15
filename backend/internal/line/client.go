@@ -49,18 +49,25 @@ type HTTPClient struct {
 }
 
 // NewHTTPClient は HTTPClient を生成する。baseURL が空なら https://api.line.me、httpClient が nil なら 10 秒タイムアウトのクライアントを使う。
+// Authorization や X-Line-Retry-Key の意図しない転送を防ぐため、注入されたクライアントも含めてリダイレクトを自動追跡しない。
 func NewHTTPClient(baseURL, channelAccessToken string, httpClient *http.Client) *HTTPClient {
 	trimmedURL := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if trimmedURL == "" {
 		trimmedURL = defaultBaseURL
 	}
+	var clientCopy http.Client
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: defaultHTTPTimeout}
+		clientCopy = http.Client{Timeout: defaultHTTPTimeout}
+	} else {
+		clientCopy = *httpClient
+	}
+	clientCopy.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
 	}
 	return &HTTPClient{
 		baseURL:            trimmedURL,
 		channelAccessToken: strings.TrimSpace(channelAccessToken),
-		httpClient:         httpClient,
+		httpClient:         &clientCopy,
 	}
 }
 
@@ -76,8 +83,8 @@ type textMessage struct {
 
 // PushTextMessage は X-Line-Retry-Key を付与して LINE Messaging API へテキストメッセージを送信する。
 //   - 2xx または 409 Conflict -> DeliveryOutcomeSent, nil
-//   - その他 HTTP 4xx / 5xx  -> DeliveryOutcomeFailed, error（HTTP ステータスのみを含み機密情報は含めない）
-//   - 通信失敗 / タイムアウト -> DeliveryOutcomeUnknown, error
+//   - HTTP 5xx または通信失敗  -> DeliveryOutcomeUnknown, error（受理済みか否定できないため同一リトライキーで回復対象）
+//   - HTTP 3xx / その他 4xx   -> DeliveryOutcomeFailed, error（明示的な拒否・リダイレクト非追跡。機密情報は含めない）
 func (c *HTTPClient) PushTextMessage(
 	ctx context.Context,
 	lineUserID, message, retryKey string,
@@ -126,6 +133,12 @@ func (c *HTTPClient) PushTextMessage(
 	// 2xx は通常配信成功、409 Conflict は同一 X-Line-Retry-Key により前回到達済として安全に SENT 回復
 	if (resp.StatusCode >= 200 && resp.StatusCode < 300) || resp.StatusCode == http.StatusConflict {
 		return DeliveryOutcomeSent, nil
+	}
+
+	// 5xx はサーバー側で配信処理後に失敗した可能性を否定できないため UNKNOWN とし、
+	// 有効期間内の回復時に同一 X-Line-Retry-Key とペイロードを再利用できるようにする
+	if resp.StatusCode >= 500 && resp.StatusCode < 600 {
+		return DeliveryOutcomeUnknown, fmt.Errorf("line push API returned HTTP %d", resp.StatusCode)
 	}
 
 	return DeliveryOutcomeFailed, fmt.Errorf("line push API returned HTTP %d", resp.StatusCode)
