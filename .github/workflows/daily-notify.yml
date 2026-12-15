@@ -1,0 +1,75 @@
+name: Daily Payment Notification Batch
+
+on:
+  schedule:
+    # 毎日 09:00 JST (= 00:00 UTC) に日次通知バッチを実行
+    - cron: "0 0 * * *"
+  workflow_dispatch:
+    inputs:
+      target_date:
+        description: "実行対象日（YYYY-MM-DD・JST。空欄時はサーバー当日）"
+        required: false
+        default: ""
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: daily-payment-notification-batch
+  cancel-in-progress: false
+
+jobs:
+  notify:
+    name: Trigger Daily Notify Endpoint
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Call POST /api/v1/batch/notify
+        env:
+          BATCH_API_URL: ${{ secrets.BATCH_API_URL }}
+          BATCH_SECRET: ${{ secrets.BATCH_SECRET }}
+          TARGET_DATE: ${{ inputs.target_date }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${BATCH_API_URL}" ] || [ -z "${BATCH_SECRET}" ]; then
+            echo "::error::BATCH_API_URL and BATCH_SECRET secrets must be configured."
+            exit 1
+          fi
+
+          base_url="${BATCH_API_URL%/}"
+          echo "::add-mask::${base_url}"
+
+          payload="{}"
+          if [ -n "${TARGET_DATE}" ]; then
+            if [[ ! "${TARGET_DATE}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+              echo "::error::target_date must match YYYY-MM-DD."
+              exit 1
+            fi
+            payload="$(jq -nc --arg target_date "${TARGET_DATE}" '{target_date: $target_date}')"
+          fi
+
+          # X-Batch-Secret をプロセス引数へ露出させないため curl --config -（標準入力）経由でヘッダーを渡す
+          header_config="$(printf 'X-Batch-Secret: %s' "${BATCH_SECRET}" | jq -Rs '.')"
+          response="$(
+            printf 'header = %s\n' "${header_config}" | curl \
+              --fail-with-body \
+              --silent \
+              --show-error \
+              --max-time 45 \
+              --request POST \
+              --header "Content-Type: application/json" \
+              --config - \
+              --data "${payload}" \
+              "${base_url}/api/v1/batch/notify"
+          )"
+
+          echo "${response}"
+
+          # 1件でも FAILED / UNKNOWN が含まれる場合はサイレント成功にせずジョブを失敗させる
+          non_sent_count="$(printf '%s' "${response}" | jq -r '[.sent_notifications[]? | select(.delivery_status != "SENT")] | length')"
+          if [ "${non_sent_count}" -ne 0 ]; then
+            echo "::error::${non_sent_count} notification(s) did not reach SENT status (FAILED or UNKNOWN)."
+            exit 1
+          fi

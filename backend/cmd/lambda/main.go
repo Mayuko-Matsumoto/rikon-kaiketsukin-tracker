@@ -12,6 +12,7 @@ import (
 
 	"github.com/Mayuko-Matsumoto/rikon-kaiketsukin-tracker/backend/internal/config"
 	"github.com/Mayuko-Matsumoto/rikon-kaiketsukin-tracker/backend/internal/db"
+	"github.com/Mayuko-Matsumoto/rikon-kaiketsukin-tracker/backend/internal/line"
 	"github.com/Mayuko-Matsumoto/rikon-kaiketsukin-tracker/backend/internal/repository"
 	"github.com/Mayuko-Matsumoto/rikon-kaiketsukin-tracker/backend/internal/router"
 	"github.com/Mayuko-Matsumoto/rikon-kaiketsukin-tracker/backend/internal/service"
@@ -54,13 +55,22 @@ func main() {
 
 	contractRepo := repository.NewPostgresContractRepository(pool)
 	paymentRepo := repository.NewPostgresPaymentRepository(pool)
+	notifyRepo := repository.NewPostgresNotificationRepository(pool)
 	summarySvc := service.NewSummaryService(contractRepo, nil)
 	paymentSvc := service.NewPaymentService(paymentRepo, nil)
+
+	var lineClient line.Client
+	if cfg.LineChannelAccessToken != "" {
+		lineClient = line.NewHTTPClient(cfg.LineAPIBaseURL, cfg.LineChannelAccessToken, nil)
+	}
+	notifySvc := service.NewNotifyService(notifyRepo, lineClient, nil)
 
 	h, err := newLambdaHandler(router.Dependencies{
 		Pinger:         pool,
 		SummaryService: summarySvc,
 		PaymentService: paymentSvc,
+		NotifyService:  notifySvc,
+		BatchSecret:    cfg.BatchSecret,
 	})
 	if err != nil {
 		log.Fatalf("failed to initialize lambda handler: %v", err)

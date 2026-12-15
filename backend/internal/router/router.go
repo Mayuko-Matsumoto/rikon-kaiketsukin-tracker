@@ -13,6 +13,8 @@ type Dependencies struct {
 	Pinger         handler.Pinger
 	SummaryService handler.SummaryGetter
 	PaymentService handler.PaymentMutator
+	NotifyService  handler.BatchNotifier
+	BatchSecret    string
 }
 
 // New はアプリケーションの全ルーティングと共通ミドルウェアを組み込んだ Gin エンジンを返す。
@@ -29,12 +31,14 @@ func New(deps Dependencies) (*gin.Engine, error) {
 
 	summaryHandler := handler.NewSummaryHandler(deps.SummaryService)
 	paymentHandler := handler.NewPaymentHandler(deps.PaymentService)
+	notifyHandler := handler.NewNotifyHandler(deps.NotifyService)
 
 	v1 := r.Group("/api/v1")
 	{
 		v1.GET("/contracts/:id/summary", summaryHandler.GetSummary)
 		v1.POST("/payments/:id/report", paymentHandler.Report)
 		v1.PATCH("/payments/:id/approve", paymentHandler.Approve)
+		v1.POST("/batch/notify", handler.BatchAuthMiddleware(deps.BatchSecret), notifyHandler.Execute)
 	}
 
 	return r, nil
